@@ -1,5 +1,7 @@
 # VRChat 3D Capture
 
+[![Support me on Ko-fi](https://img.shields.io/badge/support_me-on_kofi-red?style=for-the-badge&logo=kofi)](https://ko-fi.com/nickacpt)
+
 This is an assortment of random bits and pieces that I use on my gaussian splatting workflow for VRChat.
 
 My workflow embeds the camera pose and intrinsics directly onto the source images - these then get processed by a bun script to generate colmap data.
@@ -7,6 +9,9 @@ My workflow embeds the camera pose and intrinsics directly onto the source image
 Some of my examples:
 - [VRChat Meetup - 遠郷の冬めく処 -Nostalgic Winter Riverside-](https://superspl.at/scene/4cbfaed1)
 - [VRChat Meetup - Furry Karaoke](https://superspl.at/scene/6510534e)
+
+
+This work is licensed under the GPL 3.0 license, share the knowledge if you end up adapting it! Also, please credit me if you end up using this technique in your own work, I would love to see it.
 
 ----
 

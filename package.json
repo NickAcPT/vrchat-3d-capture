@@ -1,0 +1,12 @@
+{
+  "name": "vrchat-3d-capture",
+  "module": "extract-frames-to-colmap.ts",
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  }
+}

@@ -1,0 +1,1226 @@
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+
+export type Vec3 = { x: number; y: number; z: number };
+export type Quat = { x: number; y: number; z: number; w: number };
+
+export type FrameMetadata = {
+  photoPos: Vec3;
+  photoRot: Quat;
+  photoIntrinsics: {
+    fx: number;
+    fy: number;
+    cx: number;
+    cy: number;
+  };
+};
+
+type Pose = {
+  cameraPositionWorld: Vec3;
+  cameraRotationWorld: Quat;
+};
+
+type CliOptions = {
+  videoPath: string;
+  cleanFrames: boolean;
+  fovDeg: number;
+  debug: boolean;
+  debugDir?: string;
+  centerData: boolean;
+  extractDepth: boolean;
+  fps?: number | undefined;
+};
+
+// Pixel and cell layout for the metadata strip (bottom of each frame).
+// Each cell is an NxN pixel block that encodes one bit/byte across rows.
+export const CELL_SIZE = 8; // pixels per cell side
+
+// Payload layout (how many floats/bytes/bits are encoded in a strip)
+export const PAYLOAD_FLOAT_COUNT = 11; // number of 32-bit floats encoded
+export const PAYLOAD_BYTE_COUNT = PAYLOAD_FLOAT_COUNT * 4; // bytes
+export const PAYLOAD_BIT_COUNT = PAYLOAD_BYTE_COUNT * 8; // bits
+
+// Bitgrid geometry (columns correspond to bits per byte row)
+export const BIT_COLUMNS = 8; // bits per byte
+export const BIT_ROWS = PAYLOAD_BYTE_COUNT; // number of byte-rows in the strip
+
+// Cell/grid derived values
+export const CELL_COUNT = BIT_COLUMNS; // cells across per row
+export const STRIP_WIDTH = CELL_SIZE * CELL_COUNT; // pixels across the strip
+export const STRIP_ROW_COUNT = BIT_ROWS; // rows of cells in the strip
+export const STRIP_HEIGHT = CELL_SIZE * STRIP_ROW_COUNT; // pixels tall the strip
+
+// Depth reconstruction layout (segments packed horizontally when extracting depth)
+export const DEPTH_SEGMENT_COUNT = 5;
+export const DEPTH_CROP_FRACTION = 1 / DEPTH_SEGMENT_COUNT; // fraction of width used per depth segment
+
+// Position/quat/intrinsics byte layout within the decoded payload bytes
+const POSITION_COMPONENT_COUNT = 3; // x,y,z
+const POSITION_COMPONENT_STRIDE = 4; // bytes per float
+const POSITION_BYTE_OFFSET = 0; // position starts at byte 0 in payload
+const POSITION_BYTE_COUNT = POSITION_COMPONENT_COUNT * POSITION_COMPONENT_STRIDE;
+const PHOTO_QUAT_BYTE_OFFSET = POSITION_BYTE_OFFSET + POSITION_BYTE_COUNT; // quaternion follows position
+const QUAT_COMPONENT_COUNT = 4; // x,y,z,w
+const PHOTO_QUAT_BYTE_COUNT = QUAT_COMPONENT_COUNT * POSITION_COMPONENT_STRIDE;
+const PHOTO_INTRINSICS_BYTE_OFFSET = PHOTO_QUAT_BYTE_OFFSET + PHOTO_QUAT_BYTE_COUNT; // intrinsics follow quaternion
+
+let DEBUG_MODE = false;
+let GLOBAL_FRAME_RATE: number | undefined = undefined;
+const textDecoder = new TextDecoder();
+
+function usage(): never {
+  console.error(
+    [
+      "Usage:",
+      "  bun run extract-frames-to-colmap.ts <videoPath> [--clean-frames] [--fov-deg 60] [--debug] [--debug-strip-dir strips_debug] [--no-center-data] [--extract-depth]",
+      "",
+      "Requirements:",
+      "  - ffmpeg in PATH",
+      "  - ffprobe in PATH",
+    ].join("\n")
+  );
+  process.exit(1);
+}
+
+function parseArgs(argv: string[]): CliOptions {
+  if (argv.length < 3) {
+    usage();
+  }
+
+  const inputVideoPath = argv[2];
+  if (!inputVideoPath) {
+    usage();
+  }
+  const videoPath = resolve(inputVideoPath);
+  let cleanFrames = true;
+  let fovDeg = 60;
+  let debug = false;
+  let debugDir: string | undefined;
+  let centerData = true;
+  let extractDepth = false;
+  let fps: number | undefined;
+
+  for (let i = 3; i < argv.length; i++) {
+    const arg = argv[i];
+
+    if (arg === "--clean-frames") {
+      cleanFrames = true;
+      continue;
+    }
+
+    if (arg === "--debug") {
+      debug = true;
+      continue;
+    }
+
+    if (arg === "--no-center-data") {
+      centerData = false;
+      continue;
+    }
+
+    if (arg === "--extract-depth") {
+      extractDepth = true;
+      continue;
+    }
+
+    if (arg === "--debug-dir") {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error("Missing value for --debug-dir");
+      }
+      debugDir = next;
+      i++;
+      continue;
+    }
+
+    if (arg === "--fov-deg") {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error("Missing value for --fov-deg");
+      }
+      const parsed = Number(next);
+      if (!Number.isFinite(parsed) || parsed <= 0 || parsed >= 179) {
+        throw new Error("--fov-deg must be a number between 0 and 179");
+      }
+      fovDeg = parsed;
+      i++;
+      continue;
+    }
+
+    if (arg === "--fps") {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error("Missing value for --fps");
+      }
+      const parsed = Number(next);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error("--fps must be a positive number");
+      }
+      // allow fractional fps
+      fps = parsed;
+      i++;
+      continue;
+    }
+
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+
+  return {
+    videoPath,
+    cleanFrames,
+    fovDeg,
+    debug,
+    debugDir,
+    centerData,
+    extractDepth,
+    fps,
+  };
+}
+
+export function runOrThrow(command: string, args: string[], captureStdout = true): Buffer {
+  const printableCmd = [command, ...args.map((a) => (a.includes(" ") ? `"${a}"` : a))].join(" ");
+  if (DEBUG_MODE) {
+    console.log(`[exec] ${printableCmd}`);
+  }
+
+  let stdout: Uint8Array = new Uint8Array();
+  let stderr: Uint8Array = new Uint8Array();
+  let status: number | null = null;
+  let spawnError: unknown;
+
+  if (typeof Bun !== "undefined") {
+    const proc = Bun.spawnSync([command, ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const bunStdout = proc.stdout;
+    const bunStderr = proc.stderr;
+    if (typeof bunStdout === "string") {
+      stdout = Buffer.from(bunStdout);
+    } else {
+      stdout = new Uint8Array(bunStdout);
+    }
+    if (typeof bunStderr === "string") {
+      stderr = Buffer.from(bunStderr);
+    } else {
+      stderr = new Uint8Array(bunStderr);
+    }
+    status = proc.exitCode;
+  } else {
+    const result = spawnSync(command, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: null,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    const nodeStdout = result.stdout;
+    const nodeStderr = result.stderr;
+    if (typeof nodeStdout === "string") {
+      stdout = Buffer.from(nodeStdout);
+    } else {
+      stdout = nodeStdout ?? new Uint8Array();
+    }
+    if (typeof nodeStderr === "string") {
+      stderr = Buffer.from(nodeStderr);
+    } else {
+      stderr = nodeStderr ?? new Uint8Array();
+    }
+    status = result.status;
+    spawnError = result.error;
+  }
+
+  const stderrText = textDecoder.decode(stderr);
+  const stdoutText = textDecoder.decode(stdout);
+
+  if (DEBUG_MODE) {
+    if (stderrText.trim().length > 0) {
+      console.log(`[stderr:${command}]\n${stderrText}`);
+    }
+
+    if (!captureStdout && stdoutText.trim().length > 0) {
+      console.log(`[stdout:${command}]\n${stdoutText}`);
+    }
+  }
+
+  if (spawnError) {
+    throw spawnError;
+  }
+
+  if (status !== 0) {
+    throw new Error(
+      `${command} failed with code ${status}.\nCommand: ${printableCmd}\nStderr:\n${stderrText}\nStdout:\n${stdoutText}`
+    );
+  }
+
+  return Buffer.from(captureStdout ? stdout : new Uint8Array());
+}
+
+function runText(command: string, args: string[]): string {
+  const output = runOrThrow(command, args, true);
+  return output.toString("utf8").trim();
+}
+
+function ensureVideoExists(videoPath: string): void {
+  const st = statSync(videoPath, { throwIfNoEntry: false });
+  if (!st || !st.isFile()) {
+    throw new Error(`Video file does not exist: ${videoPath}`);
+  }
+}
+
+function getVideoDimensions(videoPath: string): { width: number; height: number } {
+  const out = runText("ffprobe", [
+    "-v",
+    "error",
+    "-select_streams",
+    "v:0",
+    "-show_entries",
+    "stream=width,height",
+    "-of",
+    "csv=s=x:p=0",
+    videoPath,
+  ]);
+
+  const [wStr, hStr] = out.split("x");
+  const width = Number(wStr);
+  const height = Number(hStr);
+
+  if (!Number.isFinite(width) || !Number.isFinite(height)) {
+    throw new Error(`Could not parse video dimensions from ffprobe output: ${out}`);
+  }
+
+  return { width, height };
+}
+
+function extractFrames(videoPath: string, framesDir: string, cleanFrames: boolean): void {
+  mkdirSync(framesDir, { recursive: true });
+
+  if (cleanFrames) {
+    for (const name of readdirSync(framesDir)) {
+      if (name.toLowerCase().endsWith(".png")) {
+        rmSync(join(framesDir, name));
+      }
+    }
+  }
+
+  const vfArgs = GLOBAL_FRAME_RATE ? ["-vf", `fps=${GLOBAL_FRAME_RATE}`] : [];
+
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      videoPath,
+      ...vfArgs,
+      "-vsync",
+      "0",
+      join(framesDir, "frame_%06d.png"),
+    ],
+    false
+  );
+}
+
+function getDepthPackedDimensionsExpressions(): { width: string; height: string } {
+  return {
+    width: `ceil(iw*${DEPTH_CROP_FRACTION / DEPTH_SEGMENT_COUNT})`,
+    height: `ih`,
+  };
+}
+
+function getDepthReconstructionFilterGraph(): string {
+  const dims = getDepthPackedDimensionsExpressions();
+  const packedLabels = Array.from({ length: DEPTH_SEGMENT_COUNT }, (_, index) => `[packed${index}]`).join("");
+  const segmentFilters = Array.from({ length: DEPTH_SEGMENT_COUNT }, (_, index) => {
+    const segmentHeight = `floor(ih/${DEPTH_SEGMENT_COUNT})`;
+    const sourceY = `(${DEPTH_SEGMENT_COUNT - 1 - index})*${segmentHeight}`;
+    return `[packed${index}]crop=iw:${segmentHeight}:0:${sourceY}[segment${index}]`;
+  });
+  const segmentOutputs = Array.from({ length: DEPTH_SEGMENT_COUNT }, (_, index) => `[segment${index}]`).join("");
+
+  return [
+    `[0:v]crop=${dims.width}:${dims.height}:iw-${dims.width}:0,split=${DEPTH_SEGMENT_COUNT}${packedLabels}`,
+    ...segmentFilters,
+    `${segmentOutputs}hstack=inputs=${DEPTH_SEGMENT_COUNT}[out]`,
+  ].join(";");
+}
+
+function buildMaskFilter(excludeDepthRegion: boolean): string {
+  const filters = [
+    "format=rgba",
+    "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill",
+    `drawbox=x=0:y=ih-${STRIP_HEIGHT}:w=${STRIP_WIDTH}:h=${STRIP_HEIGHT}:color=black:t=fill`,
+  ];
+
+  if (excludeDepthRegion) {
+    const dims = getDepthPackedDimensionsExpressions();
+    filters.push(`drawbox=x=iw-${dims.width}:y=0:w=${dims.width}:h=${dims.height}:color=black:t=fill`);
+  }
+
+  return filters.join(",");
+}
+
+function exportFrameMasks(framesDir: string, masksDir: string, cleanExisting: boolean, excludeDepthRegion: boolean): void {
+  mkdirSync(masksDir, { recursive: true });
+
+  if (cleanExisting) {
+    for (const name of readdirSync(framesDir)) {
+      if (name.toLowerCase().endsWith(".mask.png")) {
+        rmSync(join(framesDir, name));
+      }
+    }
+    for (const name of readdirSync(masksDir)) {
+      if (name.toLowerCase().endsWith(".png")) {
+        rmSync(join(masksDir, name));
+      }
+    }
+  }
+
+  {
+    const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+    const maskFilter = buildMaskFilter(excludeDepthRegion);
+    runOrThrow(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        ...frArgs,
+        "-start_number",
+        "1",
+        "-i",
+        join(framesDir, "frame_%06d.png"),
+        "-vsync",
+        "0",
+        "-vf",
+        maskFilter,
+        join(framesDir, "frame_%06d.mask.png"),
+      ],
+      false
+    );
+  }
+
+  {
+    const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+    const maskFilter = buildMaskFilter(excludeDepthRegion);
+    runOrThrow(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        ...frArgs,
+        "-start_number",
+        "1",
+        "-i",
+        join(framesDir, "frame_%06d.png"),
+        "-vsync",
+        "0",
+        "-vf",
+        maskFilter,
+        join(masksDir, "frame_%06d.png"),
+      ],
+      false
+    );
+  }
+}
+
+function exportDepthMaps(framesDir: string, depthDir: string, cleanExisting: boolean): void {
+  mkdirSync(depthDir, { recursive: true });
+
+  if (cleanExisting) {
+    for (const name of readdirSync(framesDir)) {
+      if (name.toLowerCase().endsWith(".depth.png")) {
+        rmSync(join(framesDir, name));
+      }
+    }
+
+    for (const name of readdirSync(depthDir)) {
+      if (name.startsWith("depth_") && name.toLowerCase().endsWith(".png")) {
+        rmSync(join(depthDir, name));
+      }
+    }
+  }
+
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+  const depthReconstructionFilter = getDepthReconstructionFilterGraph();
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(framesDir, "frame_%06d.png"),
+      "-vsync",
+      "0",
+      "-filter_complex",
+      depthReconstructionFilter,
+      "-map",
+      "[out]",
+      join(framesDir, "frame_%06d.depth.png"),
+    ],
+    false
+  );
+
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(framesDir, "frame_%06d.png"),
+      "-vsync",
+      "0",
+      "-filter_complex",
+      depthReconstructionFilter,
+      "-map",
+      "[out]",
+      join(depthDir, "depth_%06d.png"),
+    ],
+    false
+  );
+}
+
+function listFramePaths(framesDir: string): string[] {
+  return readdirSync(framesDir)
+    .filter((name) => name.startsWith("frame_") && name.toLowerCase().endsWith(".png") && !name.toLowerCase().endsWith(".mask.png") && !name.toLowerCase().endsWith(".depth.png"))
+    .sort((a, b) => a.localeCompare(b))
+    .map((name) => join(framesDir, name));
+}
+
+function sampleCellRgba(rawRgba: Buffer, cellIndex: number, rowIndex: number): [number, number, number, number] {
+  // Average the center of the cell to reduce macroblock/compression noise.
+  const startX = cellIndex * CELL_SIZE + 2;
+  const endX = cellIndex * CELL_SIZE + 6;
+  const rowStart = rowIndex * CELL_SIZE;
+  const startY = rowStart + 2;
+  const endY = rowStart + 6;
+
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let aSum = 0;
+  let count = 0;
+
+  for (let y = startY; y < endY; y++) {
+    for (let x = startX; x < endX; x++) {
+      const idx = (y * STRIP_WIDTH + x) * 4;
+      rSum += rawRgba[idx] ?? 0;
+      gSum += rawRgba[idx + 1] ?? 0;
+      bSum += rawRgba[idx + 2] ?? 0;
+      aSum += rawRgba[idx + 3] ?? 0;
+      count++;
+    }
+  }
+
+  const denom = Math.max(1, count * 255);
+  return [rSum / denom, gSum / denom, bSum / denom, aSum / denom];
+}
+
+function sampleCellByte(rawRgba: Buffer, cellIndex: number, rowIndex: number): number {
+  const c = sampleCellRgba(rawRgba, cellIndex, rowIndex);
+  const gray01Srgb = (c[0] + c[1] + c[2]) / 3;
+  const gray01Linear = gray01Srgb <= 0.04045 ? gray01Srgb / 12.92 : Math.pow((gray01Srgb + 0.055) / 1.055, 2.4);
+  return Math.max(0, Math.min(255, Math.round(gray01Linear * 255)));
+}
+
+function sampleCellBit(rawRgba: Buffer, cellIndex: number, rowIndex: number): 0 | 1 {
+  return sampleCellByte(rawRgba, cellIndex, rowIndex) >= 128 ? 1 : 0;
+}
+
+
+function sampleVirtualCellByte(rawRgba: Buffer, rowIndex: number, cellIndex: number, cellsX: number): number {
+  const rowStart = rowIndex * CELL_SIZE;
+  const x0 = (cellIndex * STRIP_WIDTH) / cellsX;
+  const x1 = ((cellIndex + 1) * STRIP_WIDTH) / cellsX;
+
+  const startX = Math.max(0, Math.floor(x0 + (x1 - x0) * 0.25));
+  const endX = Math.min(STRIP_WIDTH, Math.ceil(x0 + (x1 - x0) * 0.75));
+  const startY = rowStart + 2;
+  const endY = rowStart + 6;
+
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+
+  for (let y = startY; y < endY; y++) {
+    for (let x = startX; x < endX; x++) {
+      const idx = (y * STRIP_WIDTH + x) * 4;
+      rSum += rawRgba[idx] ?? 0;
+      gSum += rawRgba[idx + 1] ?? 0;
+      bSum += rawRgba[idx + 2] ?? 0;
+      count++;
+    }
+  }
+
+  if (count <= 0) {
+    return 0;
+  }
+
+  const gray01 = (rSum + gSum + bSum) / (count * 3 * 255);
+  return Math.max(0, Math.min(255, Math.round(gray01 * 255)));
+}
+
+function sampleRowBytes(rawRgba: Buffer, rowIndex: number, cellsX: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < cellsX; i++) {
+    out.push(sampleVirtualCellByte(rawRgba, rowIndex, i, cellsX));
+  }
+  return out;
+}
+
+function decodeFloatFromBytes(b0: number, b1: number, b2: number, b3: number): number {
+  const buf = Buffer.from([b0 & 0xff, b1 & 0xff, b2 & 0xff, b3 & 0xff]);
+  return buf.readFloatBE(0);
+}
+
+function normalizeQuat(q: Quat): Quat {
+  const n = Math.hypot(q.x, q.y, q.z, q.w);
+  if (n <= 1e-12) {
+    return { x: 0, y: 0, z: 0, w: 1 };
+  }
+  return {
+    x: q.x / n,
+    y: q.y / n,
+    z: q.z / n,
+    w: q.w / n,
+  };
+}
+
+function conjQuat(q: Quat): Quat {
+  return { x: -q.x, y: -q.y, z: -q.z, w: q.w };
+}
+
+function rotateVecByQuat(v: Vec3, q: Quat): Vec3 {
+  const qv: Quat = { x: v.x, y: v.y, z: v.z, w: 0 };
+  const qConj = conjQuat(q);
+  const r = mulQuat(mulQuat(q, qv), qConj);
+  return { x: r.x, y: r.y, z: r.z };
+}
+
+function mulQuat(a: Quat, b: Quat): Quat {
+  return {
+    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+  };
+}
+
+export type DecodedStripDebug = {
+  metadata: FrameMetadata;
+  payloadBits: number[];
+  payloadBytes: number[];
+  rowBytes: number[][];
+};
+
+export function decodeFrameMetadataStripDebug(raw: Buffer, sourceName: string): DecodedStripDebug {
+  const expectedLength = STRIP_WIDTH * STRIP_HEIGHT * 4;
+  if (raw.length !== expectedLength) {
+    throw new Error(
+      `Unexpected metadata strip byte count for ${sourceName}. Expected ${expectedLength}, got ${raw.length}`
+    );
+  }
+
+  const rowBytesDense: number[][] = [];
+  for (let row = 0; row < STRIP_ROW_COUNT; row++) {
+    rowBytesDense.push(sampleRowBytes(raw, row, CELL_COUNT));
+  }
+
+  const payloadBits: number[] = new Array(PAYLOAD_BIT_COUNT).fill(0);
+  const payloadBytes: number[] = new Array(PAYLOAD_BYTE_COUNT).fill(0);
+
+  for (let row = 0; row < BIT_ROWS; row++) {
+    const payloadRow = BIT_ROWS - 1 - row;
+    let byteValue = 0;
+    for (let column = 0; column < BIT_COLUMNS; column++) {
+      const bitIndex = payloadRow * BIT_COLUMNS + column;
+      const bit = sampleCellBit(raw, column, row);
+      payloadBits[bitIndex] = bit;
+      byteValue = (byteValue << 1) | bit;
+    }
+    payloadBytes[payloadRow] = byteValue;
+  }
+
+  const bytes = payloadBytes;
+
+  const readFloatComp = (base: number): number => {
+    return decodeFloatFromBytes(
+      bytes[base] ?? 0,
+      bytes[base + 1] ?? 0,
+      bytes[base + 2] ?? 0,
+      bytes[base + 3] ?? 0
+    );
+  };
+
+  const readPositionFloat = (componentIndex: number): number => {
+    return readFloatComp(POSITION_BYTE_OFFSET + componentIndex * POSITION_COMPONENT_STRIDE);
+  };
+
+  const readQuatComp = (quatByteOffset: number, compIndex: number): number => {
+    return readFloatComp(quatByteOffset + compIndex * POSITION_COMPONENT_STRIDE);
+  };
+
+  const photoQuatRaw: Quat = {
+    x: readQuatComp(PHOTO_QUAT_BYTE_OFFSET, 0),
+    y: readQuatComp(PHOTO_QUAT_BYTE_OFFSET, 1),
+    z: readQuatComp(PHOTO_QUAT_BYTE_OFFSET, 2),
+    w: readQuatComp(PHOTO_QUAT_BYTE_OFFSET, 3),
+  };
+
+  const metadata: FrameMetadata = {
+    photoPos: {
+      x: readPositionFloat(0),
+      y: readPositionFloat(1),
+      z: readPositionFloat(2),
+    },
+    photoRot: normalizeQuat(photoQuatRaw),
+    photoIntrinsics: {
+      fx: readFloatComp(PHOTO_INTRINSICS_BYTE_OFFSET + 0 * POSITION_COMPONENT_STRIDE),
+      fy: readFloatComp(PHOTO_INTRINSICS_BYTE_OFFSET + 1 * POSITION_COMPONENT_STRIDE),
+      cx: readFloatComp(PHOTO_INTRINSICS_BYTE_OFFSET + 2 * POSITION_COMPONENT_STRIDE),
+      cy: readFloatComp(PHOTO_INTRINSICS_BYTE_OFFSET + 3 * POSITION_COMPONENT_STRIDE),
+    },
+  };
+
+  return {
+    metadata,
+    payloadBits,
+    payloadBytes,
+    rowBytes: rowBytesDense,
+  };
+}
+
+export function decodeFrameMetadataStrip(raw: Buffer, sourceName: string): FrameMetadata {
+  return decodeFrameMetadataStripDebug(raw, sourceName).metadata;
+}
+
+export function extractMetadataStripRaw(imagePath: string): Buffer {
+  return runOrThrow("ffmpeg", [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    imagePath,
+    "-vf",
+    `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT},format=rgba`,
+    "-frames:v",
+    "1",
+    "-f",
+    "rawvideo",
+    "pipe:1",
+  ]);
+}
+
+export function exportMetadataStripImage(imagePath: string, outputPath: string): void {
+  runOrThrow("ffmpeg", [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-y",
+    "-i",
+    imagePath,
+    "-vf",
+    `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`,
+    outputPath,
+  ], false);
+}
+
+function decodeAllFrameMetadata(framesDir: string, frameCount: number): FrameMetadata[] {
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+  const raw = runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(framesDir, "frame_%06d.png"),
+      "-vf",
+      `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT},format=rgba`,
+      "-f",
+      "rawvideo",
+      "pipe:1",
+    ]
+  );
+
+  const stripBytes = STRIP_WIDTH * STRIP_HEIGHT * 4;
+  if (raw.length % stripBytes !== 0) {
+    throw new Error(
+      `Unexpected metadata stream byte count. Expected a multiple of ${stripBytes}, got ${raw.length}`
+    );
+  }
+
+  const decodedCount = Math.floor(raw.length / stripBytes);
+  if (decodedCount !== frameCount) {
+    throw new Error(
+      `Decoded metadata frame count (${decodedCount}) does not match extracted frame count (${frameCount}).`
+    );
+  }
+
+  const rows: FrameMetadata[] = [];
+  for (let i = 0; i < decodedCount; i++) {
+    const start = i * stripBytes;
+    const end = start + stripBytes;
+    rows.push(decodeFrameMetadataStrip(raw.subarray(start, end), `frameIndex=${i + 1}`));
+  }
+  return rows;
+}
+
+function exportDebugStrips(framesDir: string, debugDir: string, cleanExisting: boolean): void {
+  const stripDir = join(debugDir, "strips");
+  mkdirSync(stripDir, { recursive: true });
+
+  if (cleanExisting) {
+    for (const name of readdirSync(stripDir)) {
+      if (name.toLowerCase().endsWith(".png")) {
+        rmSync(join(stripDir, name));
+      }
+    }
+  }
+
+  {
+    const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+    runOrThrow(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        ...frArgs,
+        "-start_number",
+        "1",
+        "-i",
+        join(framesDir, "frame_%06d.png"),
+        "-vsync",
+        "0",
+        "-vf",
+        `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`,
+        join(stripDir, "strip_%06d.png"),
+      ],
+      false
+    );
+  }
+}
+
+function exportDebugDepthMaps(framesDir: string, debugDir: string, cleanExisting: boolean): void {
+  const depthDir = join(debugDir, "depth");
+  mkdirSync(depthDir, { recursive: true });
+
+  if (cleanExisting) {
+    for (const name of readdirSync(depthDir)) {
+      if (name.startsWith("depth_") && name.toLowerCase().endsWith(".png")) {
+        rmSync(join(depthDir, name));
+      }
+    }
+  }
+
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+  const depthReconstructionFilter = getDepthReconstructionFilterGraph();
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(framesDir, "frame_%06d.png"),
+      "-vsync",
+      "0",
+      "-filter_complex",
+      depthReconstructionFilter,
+      "-map",
+      "[out]",
+      join(depthDir, "depth_%06d.png"),
+    ],
+    false
+  );
+}
+
+
+
+
+function choosePose(meta: FrameMetadata): Pose {
+  return { cameraPositionWorld: meta.photoPos, cameraRotationWorld: meta.photoRot };
+}
+
+function worldToCameraPose(camWorldPos: Vec3, camWorldRot: Quat): { qcw: Quat; tcw: Vec3 } {
+  // COLMAP images.txt expects world-to-camera transform:
+  // X_cam = R_cw * X_world + t_cw
+  // Given camera world pose (R_wc, C), R_cw = R_wc^T and t_cw = -R_cw * C.
+  const qwcRaw = normalizeQuat(camWorldRot);
+  // Fix orientation for downstream viewer:
+  // 1) local 180 X flip aligns vertical facing
+  // 2) world-space 180 Y yaw turns cameras inward
+  // 3) local 180 Z roll makes the image upright
+  const localFlipX180: Quat = { x: 1, y: 0, z: 0, w: 0 };
+  const worldYawY180: Quat = { x: 0, y: 1, z: 0, w: 0 };
+  const localRollZ180: Quat = { x: 0, y: 0, z: 1, w: 0 };
+  const qwcBase = normalizeQuat(mulQuat(qwcRaw, localFlipX180));
+  const qwcFacing = normalizeQuat(mulQuat(worldYawY180, qwcBase));
+  const qwc = normalizeQuat(mulQuat(qwcFacing, localRollZ180));
+  const qcw = conjQuat(qwc);
+  const rcwC = rotateVecByQuat(camWorldPos, qcw);
+  const tcw = { x: -rcwC.x, y: -rcwC.y, z: -rcwC.z };
+  return { qcw, tcw };
+}
+
+function addVec3(a: Vec3, b: Vec3): Vec3 {
+  return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+}
+
+function subVec3(a: Vec3, b: Vec3): Vec3 {
+  return { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z };
+}
+
+function scaleVec3(v: Vec3, s: number): Vec3 {
+  return { x: v.x * s, y: v.y * s, z: v.z * s };
+}
+
+function isFiniteNumber(value: number): boolean {
+  return Number.isFinite(value);
+}
+
+function isFiniteVec3(v: Vec3): boolean {
+  return isFiniteNumber(v.x) && isFiniteNumber(v.y) && isFiniteNumber(v.z);
+}
+
+function isFiniteQuat(q: Quat): boolean {
+  return isFiniteNumber(q.x) && isFiniteNumber(q.y) && isFiniteNumber(q.z) && isFiniteNumber(q.w);
+}
+
+function isNearlyZero(value: number, epsilon = 1e-6): boolean {
+  return Math.abs(value) <= epsilon;
+}
+
+function isZeroVec3(v: Vec3, epsilon = 1e-6): boolean {
+  return isNearlyZero(v.x, epsilon) && isNearlyZero(v.y, epsilon) && isNearlyZero(v.z, epsilon);
+}
+
+function isIdentityQuat(q: Quat, epsilon = 1e-6): boolean {
+  return (
+    isNearlyZero(q.x, epsilon) &&
+    isNearlyZero(q.y, epsilon) &&
+    isNearlyZero(q.z, epsilon) &&
+    isNearlyZero(q.w - 1, epsilon)
+  );
+}
+
+function shouldSkipDecodedPose(meta: FrameMetadata): { skip: true; reason: string } | { skip: false } {
+  const pose = choosePose(meta);
+
+  if (!isFiniteVec3(pose.cameraPositionWorld)) {
+    return { skip: true, reason: "non-finite camera position" };
+  }
+
+  if (!isFiniteQuat(pose.cameraRotationWorld)) {
+    return { skip: true, reason: "non-finite camera rotation" };
+  }
+
+  if (isZeroVec3(pose.cameraPositionWorld) && isIdentityQuat(pose.cameraRotationWorld)) {
+    return { skip: true, reason: "zero position with identity rotation" };
+  }
+
+  return { skip: false };
+}
+
+function computeCentroid(points: Vec3[]): Vec3 {
+  if (points.length === 0) {
+    return { x: 0, y: 0, z: 0 };
+  }
+  let sum = { x: 0, y: 0, z: 0 };
+  for (const p of points) {
+    sum = addVec3(sum, p);
+  }
+  return scaleVec3(sum, 1 / points.length);
+}
+
+function toColmapCameraLine(
+  width: number,
+  height: number,
+  fovDeg: number,
+  intrinsics?: { fx: number; fy: number; cx: number; cy: number }
+): string {
+  const fovRad = (fovDeg * Math.PI) / 180.0;
+  const fallbackFx = width / (2.0 * Math.tan(fovRad / 2.0));
+  const fx = intrinsics && Number.isFinite(intrinsics.fx) && intrinsics.fx > 0 ? intrinsics.fx : fallbackFx;
+  const fy = intrinsics && Number.isFinite(intrinsics.fy) && intrinsics.fy > 0 ? intrinsics.fy : fx;
+  const cx = intrinsics && Number.isFinite(intrinsics.cx) ? intrinsics.cx : width / 2.0;
+  const cy = intrinsics && Number.isFinite(intrinsics.cy) ? intrinsics.cy : height / 2.0;
+  return `1 PINHOLE ${width} ${height} ${fx.toFixed(8)} ${fy.toFixed(8)} ${cx.toFixed(8)} ${cy.toFixed(8)}`;
+}
+
+function main(): void {
+  const argv = typeof Bun !== "undefined" ? Bun.argv : process.argv;
+  const opts = parseArgs(argv);
+  DEBUG_MODE = opts.debug;
+  GLOBAL_FRAME_RATE = opts.fps;
+  ensureVideoExists(opts.videoPath);
+
+  const videoDir = dirname(opts.videoPath);
+  const videoStem = basename(opts.videoPath, extname(opts.videoPath));
+  const framesDir = join(videoDir, "images");
+  const masksDir = join(videoDir, "masks");
+  const depthDir = join(videoDir, "depth");
+  const colmapDir = join(videoDir);
+  const debugDir = opts.debugDir
+    ? (isAbsolute(opts.debugDir) ? opts.debugDir : join(videoDir, opts.debugDir))
+    : undefined;
+
+  console.log(`Video: ${opts.videoPath}`);
+  console.log(`Frames dir: ${framesDir}`);
+  console.log(`COLMAP dir: ${colmapDir}`);
+  console.log(`Debug mode: ${opts.debug ? "on" : "off"}`);
+  console.log(`Center data: ${opts.centerData ? "on" : "off"}`);
+  console.log(`Extract depth: ${opts.extractDepth ? "on" : "off"}`);
+  console.log(`Frame rate: ${GLOBAL_FRAME_RATE ?? "(process all frames)"}`);
+  if (debugDir) {
+    console.log(`Debug strip export dir: ${debugDir}`);
+  }
+
+  extractFrames(opts.videoPath, framesDir, opts.cleanFrames);
+  exportFrameMasks(framesDir, masksDir, opts.cleanFrames, opts.extractDepth);
+  if (opts.extractDepth) {
+    exportDepthMaps(framesDir, depthDir, opts.cleanFrames);
+  }
+
+  const framePaths = listFramePaths(framesDir);
+  if (framePaths.length === 0) {
+    throw new Error("No frames were extracted.");
+  }
+
+  if (debugDir) {
+    exportDebugStrips(framesDir, debugDir, opts.cleanFrames);
+    if (opts.extractDepth) {
+      exportDebugDepthMaps(framesDir, debugDir, opts.cleanFrames);
+    }
+  }
+
+  const metadataByFrame = decodeAllFrameMetadata(framesDir, framePaths.length);
+
+  const { width, height } = getVideoDimensions(opts.videoPath);
+  mkdirSync(colmapDir, { recursive: true });
+  const firstIntrinsics = metadataByFrame[0]?.photoIntrinsics;
+
+  const camerasTxt = [
+    "# Camera list with one line of data per camera:",
+    "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]",
+    "# Number of cameras: 1",
+    toColmapCameraLine(width, height, opts.fovDeg, firstIntrinsics),
+    "",
+  ].join("\n");
+
+  // imagesLines will be created after trimming logic so header matches kept frames
+
+  const debugRows: Array<Record<string, unknown>> = [];
+  const skippedFrames: Array<{ index: number; frameName: string; reason: string }> = [];
+  const validFrameIndices: number[] = [];
+  const uncenteredCameraPositions: Vec3[] = [];
+
+  for (let i = 0; i < metadataByFrame.length; i++) {
+    const meta = metadataByFrame[i];
+    const framePath = framePaths[i];
+    if (!meta || !framePath) {
+      continue;
+    }
+
+    const skipDecision = shouldSkipDecodedPose(meta);
+    if (skipDecision.skip) {
+      skippedFrames.push({
+        index: i,
+        frameName: basename(framePath),
+        reason: skipDecision.reason ?? "invalid decoded pose",
+      });
+      continue;
+    }
+
+    const pose = choosePose(meta);
+    validFrameIndices.push(i);
+    uncenteredCameraPositions.push(pose.cameraPositionWorld);
+  }
+
+  if (validFrameIndices.length === 0) {
+    throw new Error("No valid decoded frames remained after filtering invalid metadata poses.");
+  }
+
+  if (skippedFrames.length > 0) {
+    console.warn(`Skipping ${skippedFrames.length} frame(s) with invalid decoded poses:`);
+    for (const skipped of skippedFrames) {
+      console.warn(`  - ${skipped.frameName}: ${skipped.reason}`);
+    }
+  }
+
+  const centerOffset = opts.centerData
+    ? (() => {
+        const centroid = computeCentroid(uncenteredCameraPositions);
+        const minY =
+          uncenteredCameraPositions.length > 0
+            ? Math.min(...uncenteredCameraPositions.map((p) => p.y))
+            : 0;
+        // Keep horizontal recentering while anchoring vertical origin to the path's lowest point.
+        return { x: centroid.x, y: minY, z: centroid.z };
+      })()
+    : { x: 0, y: 0, z: 0 };
+  if (opts.centerData) {
+    console.log(
+      `Center offset: x=${centerOffset.x.toFixed(6)} y=${centerOffset.y.toFixed(6)} z=${centerOffset.z.toFixed(6)}`
+    );
+  }
+
+  // Trim trailing frames that share the same camera pose (keep first of the stationary tail)
+  const makePoseKey = (meta: FrameMetadata, index: number, centerOffsetLocal: Vec3) => {
+    const rawPose = choosePose(meta);
+    const centered = opts.centerData ? subVec3(rawPose.cameraPositionWorld, centerOffsetLocal) : rawPose.cameraPositionWorld;
+    const normalizedPos = { x: centered.x, y: -centered.y, z: centered.z };
+    const q = normalizeQuat(rawPose.cameraRotationWorld);
+    // stringify with limited precision to allow small numeric noise
+    const pStr = `${normalizedPos.x.toFixed(6)},${normalizedPos.y.toFixed(6)},${normalizedPos.z.toFixed(6)}`;
+    const qStr = `${q.x.toFixed(6)},${q.y.toFixed(6)},${q.z.toFixed(6)},${q.w.toFixed(6)}`;
+    return `${pStr}|${qStr}`;
+  };
+
+  const allPoseKeys = validFrameIndices.map((frameIndex) => makePoseKey(metadataByFrame[frameIndex] as FrameMetadata, frameIndex, centerOffset));
+  // Walk backward to find start index of final run of identical pose keys
+  let trimFromIndex: number | null = null;
+  if (allPoseKeys.length > 1) {
+    let j = allPoseKeys.length - 1;
+    while (j > 0 && allPoseKeys[j] === allPoseKeys[j - 1]) {
+      j--;
+    }
+    // if j is not the last index, there was a tail of duplicates starting at j
+    if (j < allPoseKeys.length - 1) {
+      trimFromIndex = j; // keep this one, drop indices > j
+      if (DEBUG_MODE) {
+        console.log(`Trimming ${allPoseKeys.length - 1 - j} trailing duplicate frames, keeping frame ${j + 1}`);
+      }
+    }
+  }
+  const keptFrameIndices = (() => {
+    if (trimFromIndex === null) return [...validFrameIndices];
+    return validFrameIndices.slice(0, (trimFromIndex as number) + 1);
+  })();
+
+  const imagesLines: string[] = [
+    "# Image list with two lines of data per image:",
+    "#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME",
+    "#   POINTS2D[] as (X, Y, POINT3D_ID)",
+    `# Number of images: ${keptFrameIndices.length}`,
+  ];
+  
+
+  for (const i of keptFrameIndices) {
+    const framePath = framePaths[i];
+    if (!framePath) {
+      throw new Error(`Missing frame path for frame index ${i + 1}`);
+    }
+    if (DEBUG_MODE && (i < 3 || (i + 1) % 100 === 0)) {
+      console.log(`Decoding frame ${i + 1}/${framePaths.length}: ${framePath}`);
+    }
+
+    const frameName = basename(framePath);
+
+    const meta = metadataByFrame[i];
+    if (!meta) {
+      throw new Error(`Missing decoded metadata for frame index ${i + 1}`);
+    }
+    const rawPose = choosePose(meta);
+    const centeredPosition = opts.centerData
+      ? subVec3(rawPose.cameraPositionWorld, centerOffset)
+      : rawPose.cameraPositionWorld;
+    // Export with negative-Y-up convention expected by downstream viewer.
+    const normalizedPosition = {
+      x: centeredPosition.x,
+      y: -centeredPosition.y,
+      z: centeredPosition.z,
+    };
+    const pose: Pose = {
+      cameraPositionWorld: normalizedPosition,
+      cameraRotationWorld: rawPose.cameraRotationWorld,
+    };
+    const { qcw, tcw } = worldToCameraPose(pose.cameraPositionWorld, pose.cameraRotationWorld);
+
+    const imageId = i + 1;
+    const imageName = relative(videoDir, framePath).split("\\").join("/");
+
+    imagesLines.push(
+      [
+        imageId,
+        qcw.w.toFixed(10),
+        qcw.x.toFixed(10),
+        qcw.y.toFixed(10),
+        qcw.z.toFixed(10),
+        tcw.x.toFixed(10),
+        tcw.y.toFixed(10),
+        tcw.z.toFixed(10),
+        1,
+        imageName,
+      ].join(" ")
+    );
+    imagesLines.push("");
+
+    debugRows.push({
+      frame: frameName,
+      photoPos: meta.photoPos,
+      photoRot: meta.photoRot,
+      photoIntrinsics: meta.photoIntrinsics,
+      centerOffset,
+      uncenteredPose: rawPose,
+      chosenPose: pose,
+      colmapWorldToCamera: {
+        qcw,
+        tcw,
+      },
+    });
+  }
+
+  const points3DTxt = [
+    "# 3D point list with one line of data per point:",
+    "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)",
+    "# Number of points: 1",
+    "1 0 0 0 255 255 255 0",
+    "",
+  ].join("\n");
+
+  writeFileSync(join(colmapDir, "cameras.txt"), camerasTxt, "utf8");
+  writeFileSync(join(colmapDir, "images.txt"), `${imagesLines.join("\n")}\n`, "utf8");
+  writeFileSync(join(colmapDir, "points3D.txt"), points3DTxt, "utf8");
+  writeFileSync(join(colmapDir, `${videoStem}.decoded.json`), JSON.stringify(debugRows, null, 2), "utf8");
+
+  console.log(`Extracted ${framePaths.length} frames (wrote ${keptFrameIndices.length} images).`);
+  if (skippedFrames.length > 0) {
+    console.log(`Skipped ${skippedFrames.length} frame(s) with invalid decoded poses.`);
+  }
+  if (opts.extractDepth) {
+    console.log(`Wrote depth maps to ${depthDir}`);
+  }
+  console.log(`Wrote ${join(colmapDir, "cameras.txt")}`);
+  console.log(`Wrote ${join(colmapDir, "images.txt")}`);
+  console.log(`Wrote ${join(colmapDir, "points3D.txt")}`);
+  console.log(`Wrote ${join(colmapDir, `${videoStem}.decoded.json`)}`);
+}
+
+if (import.meta.main) {
+  main();
+}

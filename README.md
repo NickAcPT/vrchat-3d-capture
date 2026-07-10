@@ -1,0 +1,50 @@
+# VRChat 3D Capture
+
+This is an assortment of random bits and pieces that I use on my gaussian splatting workflow for VRChat.
+
+My workflow embeds the camera pose and intrinsics directly onto the source images - these then get processed by a bun script to generate colmap data.
+
+Some of my examples:
+- [VRChat Meetup - 遠郷の冬めく処 -Nostalgic Winter Riverside-](https://superspl.at/scene/4cbfaed1)
+- [VRChat Meetup - Furry Karaoke](https://superspl.at/scene/6510534e)
+
+----
+
+## Technical details
+
+The `CameraShader.shader` outputs the camera pose and intrinsics into a metadata strip on the bottom-left corner of the images.
+The `extract-frames-to-colmap.ts` script then extracts the frames, decodes that metadata, and writes a COLMAP text model next to the input video file.
+
+
+This repo includes:
+
+- `CameraHUD.unitypackage`: Unity package for the capture HUD - This includes the quad that has the shader applied, and a prefab that can be dropped into the scene.
+- `CameraShader.shader`: a copy of the shader that embeds camera metadata into captured images.
+- `extract-frames-to-colmap.ts`: video-to-COLMAP conversion script.
+
+### Caveats
+
+In no particular order:
+- The script does not automate the creation of a sparse point cloud - I have been using the [LichtFeld densification plugin](https://github.com/shadygm/Lichtfeld-Densification-Plugin) for that, although i've had success with loading the COLMAP model into Reality Scan (although you will have to clear the points3D.txt file because the import breaks otherwise)
+- If the quad gets culled, the camera metadata will not be included in the images and you'll have to manually delete the ones that don't have it. Included is the `sync-colmap-images.ps1` script that will update the images.txt file and remove whatever images don't exist from there.
+- I have been using the Dolly system with my own circular paths, if your usecase is different, you'll have to bring your own.
+
+### Requirements
+
+- [Bun](https://bun.sh/)
+- [FFmpeg](https://ffmpeg.org/) and `ffprobe`, both available on `PATH`
+- [LichtFeld Studio](https://github.com/MrNeRF/LichtFeld-Studio) for training the actual gaussian splats
+
+
+### Commands
+
+Extract the frames and generate a COLMAP model from a video:
+```powershell
+bun run .\extract-frames-to-colmap.ts "C:\path\to\capture.mp4"
+```
+
+Extract the frames and generate a COLMAP model + extract depth maps from the video:
+
+```powershell
+bun run .\extract-frames-to-colmap.ts "C:\path\to\capture.mp4" --extract-depth
+```

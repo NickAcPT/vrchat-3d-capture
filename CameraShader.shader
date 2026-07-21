@@ -8,6 +8,7 @@ Shader "NickAc/CameraDataHUD"
         _OffsetZ    ("Depth (forward)", Float)  = 0.44
         _Scale      ("Scale",           Float)  = 0.1
         [Toggle] _ShowDepthMap ("Show Depth Map", Float) = 0
+        [Toggle] _ShowNormalMap ("Show Normal Map", Float) = 0
     }
 
     SubShader
@@ -56,6 +57,47 @@ Shader "NickAc/CameraDataHUD"
                 clipPos.xyz = 2.0f * clipPos.xyz - 1.0f;
                 float4 camPos = mul(unity_CameraInvProjection, clipPos);
                 return -camPos.z / camPos.w;
+            }
+
+            float3 ReconstructViewPositionFromDepth(float zDepthFromMap, float2 screenUV)
+            {
+                #if defined(UNITY_REVERSED_Z)
+                    zDepthFromMap = 1 - zDepthFromMap;
+                    zDepthFromMap = min(zDepthFromMap, 0.999999);
+                #endif
+
+                float4 clipPos = float4(screenUV.xy, zDepthFromMap, 1.0);
+                clipPos.xyz = 2.0f * clipPos.xyz - 1.0f;
+                float4 camPos = mul(unity_CameraInvProjection, clipPos);
+                return camPos.xyz / camPos.w;
+            }
+
+            float3 SampleViewPositionFromDepth(float2 screenUV)
+            {
+                screenUV = saturate(screenUV);
+                float rawDepth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, screenUV);
+                return ReconstructViewPositionFromDepth(rawDepth, screenUV);
+            }
+
+            float3 ReconstructViewNormalFromDepth(float2 screenUV)
+            {
+                float2 texel = 1.0 / _ScreenParams.xy;
+                float3 center = SampleViewPositionFromDepth(screenUV);
+                float3 left = SampleViewPositionFromDepth(screenUV - float2(texel.x, 0.0));
+                float3 right = SampleViewPositionFromDepth(screenUV + float2(texel.x, 0.0));
+                float3 down = SampleViewPositionFromDepth(screenUV - float2(0.0, texel.y));
+                float3 up = SampleViewPositionFromDepth(screenUV + float2(0.0, texel.y));
+
+                float3 dx = abs(left.z - center.z) < abs(right.z - center.z) ? center - left : right - center;
+                float3 dy = abs(down.z - center.z) < abs(up.z - center.z) ? center - down : up - center;
+                float3 viewNormal = normalize(cross(dx, dy));
+
+                if (viewNormal.z < 0.0)
+                {
+                    viewNormal = -viewNormal;
+                }
+
+                return viewNormal.z == viewNormal.z ? viewNormal : float3(0.0, 0.0, 1.0);
             }
 
             float4 EncodeFloatRGBA_VRChatHUD(float v)
@@ -114,7 +156,7 @@ Shader "NickAc/CameraDataHUD"
             
             
             
-            float _OffsetX, _OffsetY, _OffsetZ, _Scale, _ShowDepthMap;
+            float _OffsetX, _OffsetY, _OffsetZ, _Scale, _ShowDepthMap, _ShowNormalMap;
 
             struct appdata
             {
@@ -163,42 +205,84 @@ Shader "NickAc/CameraDataHUD"
                 // Hide if not in VRChat camera mode
                 if (_VRChatCameraMode == 0.0) discard;
                 
-                static const float kDepthSegmentCount = 5.0;
-                float2 screenUV = i.pos.xy / _ScreenParams.xy;
+                static const float kMapSegmentCount = 3.0;
+                float2 screenPx = i.pos.xy;
 
-                // Pack left-to-right depth slices into a single top-right column.
-                float depthOutputWidthFraction = 1.0 / kDepthSegmentCount;
-                float segmentWidth = depthOutputWidthFraction / kDepthSegmentCount;
-                float segmentHeight = 1.0 / kDepthSegmentCount;
-                float2 miniMin = float2(1.0 - segmentWidth, 0.0);
-                float maxY = 1.0;
-                
-                if (screenUV.x >= miniMin.x && screenUV.y <= maxY)
+                // Match the extractor exactly: each packed panel is ceil(width/25)
+                // pixels wide, and each vertical slice is floor(height/5) pixels tall.
+                float mapSegmentWidthPx = ceil(_ScreenParams.x / (kMapSegmentCount * kMapSegmentCount));
+                float mapSegmentHeightPx = floor(_ScreenParams.y / kMapSegmentCount);
+                float packedPanelHeightPx = mapSegmentHeightPx * kMapSegmentCount;
+                bool showNormalMap = _ShowNormalMap >= 0.5;
+                bool showDepthMap = _ShowDepthMap >= 0.5;
+                bool isNormalPanel = false;
+                bool isDepthPanel = false;
+                float panelOffsetFromRight = 0.0;
+
+                if (showNormalMap && showDepthMap)
                 {
-                    if (_ShowDepthMap < 0.5)
+                    float normalPanelMinXPx = _ScreenParams.x - 2.0 * mapSegmentWidthPx;
+                    float depthPanelMinXPx = _ScreenParams.x - mapSegmentWidthPx;
+                    if (screenPx.x >= normalPanelMinXPx && screenPx.x < depthPanelMinXPx)
                     {
-                        discard;
+                        isNormalPanel = true;
+                        panelOffsetFromRight = 1.0;
                     }
+                    else if (screenPx.x >= depthPanelMinXPx)
+                    {
+                        isDepthPanel = true;
+                    }
+                }
+                else if (showNormalMap && screenPx.x >= _ScreenParams.x - mapSegmentWidthPx)
+                {
+                    isNormalPanel = true;
+                }
+                else if (showDepthMap && screenPx.x >= _ScreenParams.x - mapSegmentWidthPx)
+                {
+                    isDepthPanel = true;
+                }
 
-                    float2 miniUV;
+                if ((isNormalPanel || isDepthPanel) && screenPx.y < packedPanelHeightPx)
+                {
+                    float panelMinXPx = _ScreenParams.x - (panelOffsetFromRight + 1.0) * mapSegmentWidthPx;
+                    float segmentIndex = min(floor(screenPx.y / mapSegmentHeightPx), kMapSegmentCount - 1.0);
+                    float localSegmentY = screenPx.y - segmentIndex * mapSegmentHeightPx;
+                    float localSegmentX = screenPx.x - panelMinXPx;
 
-                    float segmentIndex = min(floor(screenUV.y / segmentHeight), kDepthSegmentCount - 1.0);
-                    float localSegmentY = screenUV.y - segmentIndex * segmentHeight;
-                    float localSegmentX = (screenUV.x - miniMin.x) / segmentWidth;
+                    float2 mapUV;
+                    mapUV.x = ((localSegmentX / mapSegmentWidthPx) + segmentIndex) / kMapSegmentCount;
+                    mapUV.y = localSegmentY / mapSegmentHeightPx;
 
-                    miniUV.x = (localSegmentX + segmentIndex) / kDepthSegmentCount;
-                    miniUV.y = localSegmentY / segmentHeight;
+                    if (isNormalPanel)
+                    {
+                        float3 viewNormal = ReconstructViewNormalFromDepth(mapUV);
+                        return float4(viewNormal * 0.5 + 0.5, 1.0);
+                    }
 
                     float rawDepth = SAMPLE_DEPTH_TEXTURE(
                         _CameraDepthTexture,
-                        miniUV
+                        mapUV
                     );
 
-                    float eyeDepth = LinearEyeDepth(rawDepth);
+                    float eyeDepth = GetLinearZFromZDepth_WorksWithMirrors(rawDepth, mapUV);
+                    float clipNear = max(_ProjectionParams.y, 0.00006103515625);
+                    float clipFar = max(_ProjectionParams.z, clipNear * 1.001);
 
-                    float depthMap = log2(1.0 + eyeDepth) / log2(1.0 + _ProjectionParams.z);
-                    depthMap = 1.0 - depthMap;
-                    depthMap = pow(depthMap, 10);
+                    // Encode inverse depth: near geometry is white and far geometry is black.
+                    // This range is intentionally independent of the camera's near clip plane.
+                    float depthNear = 0.1;
+                    float depthFar = min(1000.0, clipFar);
+                    depthNear = min(depthNear, depthFar * 0.999);
+
+                    float depthMap = 0.0;
+                    if (eyeDepth > 0.0 && eyeDepth == eyeDepth)
+                    {
+                        eyeDepth = min(eyeDepth, depthFar);
+                        depthMap = saturate(
+                            (rcp(eyeDepth) - rcp(depthFar)) /
+                            (rcp(depthNear) - rcp(depthFar))
+                        );
+                    }
 
                     return float4(depthMap, depthMap, depthMap, 1.0);
                 }

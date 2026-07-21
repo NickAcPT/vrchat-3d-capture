@@ -29,7 +29,9 @@ type CliOptions = {
   debugDir?: string;
   centerData: boolean;
   extractDepth: boolean;
+  extractNormals: boolean;
   fps?: number | undefined;
+  greenscreenColor?: string;
 };
 
 // Pixel and cell layout for the metadata strip (bottom of each frame).
@@ -51,9 +53,9 @@ export const STRIP_WIDTH = CELL_SIZE * CELL_COUNT; // pixels across the strip
 export const STRIP_ROW_COUNT = BIT_ROWS; // rows of cells in the strip
 export const STRIP_HEIGHT = CELL_SIZE * STRIP_ROW_COUNT; // pixels tall the strip
 
-// Depth reconstruction layout (segments packed horizontally when extracting depth)
-export const DEPTH_SEGMENT_COUNT = 5;
-export const DEPTH_CROP_FRACTION = 1 / DEPTH_SEGMENT_COUNT; // fraction of width used per depth segment
+// Packed map panel reconstruction layout (segments packed horizontally when extracting maps)
+export const DEPTH_SEGMENT_COUNT = 3;
+export const DEPTH_CROP_FRACTION = 1 / DEPTH_SEGMENT_COUNT; // fraction of width used per reconstructed map
 
 // Position/quat/intrinsics byte layout within the decoded payload bytes
 const POSITION_COMPONENT_COUNT = 3; // x,y,z
@@ -67,13 +69,14 @@ const PHOTO_INTRINSICS_BYTE_OFFSET = PHOTO_QUAT_BYTE_OFFSET + PHOTO_QUAT_BYTE_CO
 
 let DEBUG_MODE = false;
 let GLOBAL_FRAME_RATE: number | undefined = undefined;
+const DEFAULT_GREENSCREEN_COLOR = "#00ff00";
 const textDecoder = new TextDecoder();
 
 function usage(): never {
   console.error(
     [
       "Usage:",
-      "  bun run extract-frames-to-colmap.ts <videoPath> [--clean-frames] [--fov-deg 60] [--debug] [--debug-strip-dir strips_debug] [--no-center-data] [--extract-depth]",
+      "  bun run extract-frames-to-colmap.ts <videoPath> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--greenscreen ['#00ff00']]",
       "",
       "Requirements:",
       "  - ffmpeg in PATH",
@@ -99,7 +102,9 @@ function parseArgs(argv: string[]): CliOptions {
   let debugDir: string | undefined;
   let centerData = true;
   let extractDepth = false;
+  let extractNormals = false;
   let fps: number | undefined;
+  let greenscreenColor: string | undefined;
 
   for (let i = 3; i < argv.length; i++) {
     const arg = argv[i];
@@ -121,6 +126,25 @@ function parseArgs(argv: string[]): CliOptions {
 
     if (arg === "--extract-depth") {
       extractDepth = true;
+      continue;
+    }
+
+    if (arg === "--extract-normals") {
+      extractNormals = true;
+      continue;
+    }
+
+    if (arg === "--greenscreen") {
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) {
+        if (!/^#[0-9a-fA-F]{6}$/.test(next)) {
+          throw new Error("--greenscreen color must use #RRGGBB format");
+        }
+        greenscreenColor = next.toLowerCase();
+        i++;
+      } else {
+        greenscreenColor = DEFAULT_GREENSCREEN_COLOR;
+      }
       continue;
     }
 
@@ -174,7 +198,9 @@ function parseArgs(argv: string[]): CliOptions {
     debugDir,
     centerData,
     extractDepth,
+    extractNormals,
     fps,
+    greenscreenColor,
   };
 }
 
@@ -322,46 +348,86 @@ function extractFrames(videoPath: string, framesDir: string, cleanFrames: boolea
   );
 }
 
-function getDepthPackedDimensionsExpressions(): { width: string; height: string } {
+function getMapPackedDimensionsExpressions(): { width: string; height: string } {
   return {
     width: `ceil(iw*${DEPTH_CROP_FRACTION / DEPTH_SEGMENT_COUNT})`,
     height: `ih`,
   };
 }
 
-function getDepthReconstructionFilterGraph(): string {
-  const dims = getDepthPackedDimensionsExpressions();
-  const packedLabels = Array.from({ length: DEPTH_SEGMENT_COUNT }, (_, index) => `[packed${index}]`).join("");
+function getMapPanelXExpression(panelOffsetFromRight: number): string {
+  if (!Number.isInteger(panelOffsetFromRight) || panelOffsetFromRight < 0) {
+    throw new Error(`Map panel offset must be a non-negative integer, got ${panelOffsetFromRight}`);
+  }
+
+  const dims = getMapPackedDimensionsExpressions();
+  return `iw-${panelOffsetFromRight + 1}*${dims.width}`;
+}
+
+function getMapReconstructionFilterGraph(
+  finalWidth: number,
+  finalHeight: number,
+  panelOffsetFromRight: number,
+  labelBase: string
+): string {
+  if (!Number.isInteger(finalWidth) || finalWidth <= 0 || !Number.isInteger(finalHeight) || finalHeight <= 0) {
+    throw new Error(`Map output dimensions must be positive integers, got ${finalWidth}x${finalHeight}`);
+  }
+
+  const dims = getMapPackedDimensionsExpressions();
+  const sourceX = getMapPanelXExpression(panelOffsetFromRight);
+  const packedLabels = Array.from({ length: DEPTH_SEGMENT_COUNT }, (_, index) => `[${labelBase}Packed${index}]`).join("");
   const segmentFilters = Array.from({ length: DEPTH_SEGMENT_COUNT }, (_, index) => {
     const segmentHeight = `floor(ih/${DEPTH_SEGMENT_COUNT})`;
     const sourceY = `(${DEPTH_SEGMENT_COUNT - 1 - index})*${segmentHeight}`;
-    return `[packed${index}]crop=iw:${segmentHeight}:0:${sourceY}[segment${index}]`;
+    return `[${labelBase}Packed${index}]crop=iw:${segmentHeight}:0:${sourceY}[${labelBase}Segment${index}]`;
   });
-  const segmentOutputs = Array.from({ length: DEPTH_SEGMENT_COUNT }, (_, index) => `[segment${index}]`).join("");
+  const segmentOutputs = Array.from({ length: DEPTH_SEGMENT_COUNT }, (_, index) => `[${labelBase}Segment${index}]`).join("");
 
   return [
-    `[0:v]crop=${dims.width}:${dims.height}:iw-${dims.width}:0,split=${DEPTH_SEGMENT_COUNT}${packedLabels}`,
+    `[0:v]crop=${dims.width}:${dims.height}:${sourceX}:0,split=${DEPTH_SEGMENT_COUNT}${packedLabels}`,
     ...segmentFilters,
-    `${segmentOutputs}hstack=inputs=${DEPTH_SEGMENT_COUNT}[out]`,
+    `${segmentOutputs}hstack=inputs=${DEPTH_SEGMENT_COUNT}[${labelBase}]`,
+    `[${labelBase}]scale=${finalWidth}:${finalHeight}:flags=bilinear[out]`,
   ].join(";");
 }
 
-function buildMaskFilter(excludeDepthRegion: boolean): string {
-  const filters = [
-    "format=rgba",
-    "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill",
-    `drawbox=x=0:y=ih-${STRIP_HEIGHT}:w=${STRIP_WIDTH}:h=${STRIP_HEIGHT}:color=black:t=fill`,
-  ];
 
-  if (excludeDepthRegion) {
-    const dims = getDepthPackedDimensionsExpressions();
-    filters.push(`drawbox=x=iw-${dims.width}:y=0:w=${dims.width}:h=${dims.height}:color=black:t=fill`);
+function buildMaskFilter(excludedMapPanelCount: number, greenscreenColor?: string): string {
+  if (!Number.isInteger(excludedMapPanelCount) || excludedMapPanelCount < 0) {
+    throw new Error(`Excluded map panel count must be a non-negative integer, got ${excludedMapPanelCount}`);
+  }
+
+  const filters = greenscreenColor
+    ? [
+        "format=rgba",
+        `colorkey=color=0x${greenscreenColor.slice(1)}:similarity=0.01:blend=0`,
+        "alphaextract",
+      ]
+    : [
+        "format=rgba",
+        "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill",
+      ];
+
+  filters.push(`drawbox=x=0:y=ih-${STRIP_HEIGHT}:w=${STRIP_WIDTH}:h=${STRIP_HEIGHT}:color=black:t=fill`);
+
+  if (excludedMapPanelCount > 0) {
+    const dims = getMapPackedDimensionsExpressions();
+    filters.push(
+      `drawbox=x=iw-${excludedMapPanelCount}*${dims.width}:y=0:w=${excludedMapPanelCount}*${dims.width}:h=${dims.height}:color=black:t=fill`
+    );
   }
 
   return filters.join(",");
 }
 
-function exportFrameMasks(framesDir: string, masksDir: string, cleanExisting: boolean, excludeDepthRegion: boolean): void {
+function exportFrameMasks(
+  framesDir: string,
+  masksDir: string,
+  cleanExisting: boolean,
+  excludedMapPanelCount: number,
+  greenscreenColor?: string
+): void {
   mkdirSync(masksDir, { recursive: true });
 
   if (cleanExisting) {
@@ -379,7 +445,7 @@ function exportFrameMasks(framesDir: string, masksDir: string, cleanExisting: bo
 
   {
     const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
-    const maskFilter = buildMaskFilter(excludeDepthRegion);
+    const maskFilter = buildMaskFilter(excludedMapPanelCount, greenscreenColor);
     runOrThrow(
       "ffmpeg",
       [
@@ -404,7 +470,7 @@ function exportFrameMasks(framesDir: string, masksDir: string, cleanExisting: bo
 
   {
     const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
-    const maskFilter = buildMaskFilter(excludeDepthRegion);
+    const maskFilter = buildMaskFilter(excludedMapPanelCount, greenscreenColor);
     runOrThrow(
       "ffmpeg",
       [
@@ -428,25 +494,34 @@ function exportFrameMasks(framesDir: string, masksDir: string, cleanExisting: bo
   }
 }
 
-function exportDepthMaps(framesDir: string, depthDir: string, cleanExisting: boolean): void {
-  mkdirSync(depthDir, { recursive: true });
+function exportPackedPanelMaps(
+  framesDir: string,
+  outputDir: string,
+  cleanExisting: boolean,
+  finalWidth: number,
+  finalHeight: number,
+  panelOffsetFromRight: number,
+  frameSuffix: string,
+  outputPrefix: string
+): void {
+  mkdirSync(outputDir, { recursive: true });
 
   if (cleanExisting) {
     for (const name of readdirSync(framesDir)) {
-      if (name.toLowerCase().endsWith(".depth.png")) {
+      if (name.toLowerCase().endsWith(`.${frameSuffix}.png`)) {
         rmSync(join(framesDir, name));
       }
     }
 
-    for (const name of readdirSync(depthDir)) {
-      if (name.startsWith("depth_") && name.toLowerCase().endsWith(".png")) {
-        rmSync(join(depthDir, name));
+    for (const name of readdirSync(outputDir)) {
+      if (name.startsWith(`${outputPrefix}_`) && name.toLowerCase().endsWith(".png")) {
+        rmSync(join(outputDir, name));
       }
     }
   }
 
   const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
-  const depthReconstructionFilter = getDepthReconstructionFilterGraph();
+  const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, outputPrefix);
   runOrThrow(
     "ffmpeg",
     [
@@ -462,10 +537,10 @@ function exportDepthMaps(framesDir: string, depthDir: string, cleanExisting: boo
       "-vsync",
       "0",
       "-filter_complex",
-      depthReconstructionFilter,
+      reconstructionFilter,
       "-map",
       "[out]",
-      join(framesDir, "frame_%06d.depth.png"),
+      join(framesDir, `frame_%06d.${frameSuffix}.png`),
     ],
     false
   );
@@ -485,10 +560,10 @@ function exportDepthMaps(framesDir: string, depthDir: string, cleanExisting: boo
       "-vsync",
       "0",
       "-filter_complex",
-      depthReconstructionFilter,
+      reconstructionFilter,
       "-map",
       "[out]",
-      join(depthDir, "depth_%06d.png"),
+      join(outputDir, `${outputPrefix}_%06d.png`),
     ],
     false
   );
@@ -496,7 +571,7 @@ function exportDepthMaps(framesDir: string, depthDir: string, cleanExisting: boo
 
 function listFramePaths(framesDir: string): string[] {
   return readdirSync(framesDir)
-    .filter((name) => name.startsWith("frame_") && name.toLowerCase().endsWith(".png") && !name.toLowerCase().endsWith(".mask.png") && !name.toLowerCase().endsWith(".depth.png"))
+    .filter((name) => name.startsWith("frame_") && name.toLowerCase().endsWith(".png") && !name.toLowerCase().endsWith(".mask.png") && !name.toLowerCase().endsWith(".depth.png") && !name.toLowerCase().endsWith(".normal.png"))
     .sort((a, b) => a.localeCompare(b))
     .map((name) => join(framesDir, name));
 }
@@ -821,20 +896,28 @@ function exportDebugStrips(framesDir: string, debugDir: string, cleanExisting: b
   }
 }
 
-function exportDebugDepthMaps(framesDir: string, debugDir: string, cleanExisting: boolean): void {
-  const depthDir = join(debugDir, "depth");
-  mkdirSync(depthDir, { recursive: true });
+function exportDebugPackedPanelMaps(
+  framesDir: string,
+  debugDir: string,
+  cleanExisting: boolean,
+  finalWidth: number,
+  finalHeight: number,
+  panelOffsetFromRight: number,
+  mapName: string
+): void {
+  const mapDir = join(debugDir, mapName);
+  mkdirSync(mapDir, { recursive: true });
 
   if (cleanExisting) {
-    for (const name of readdirSync(depthDir)) {
-      if (name.startsWith("depth_") && name.toLowerCase().endsWith(".png")) {
-        rmSync(join(depthDir, name));
+    for (const name of readdirSync(mapDir)) {
+      if (name.startsWith(`${mapName}_`) && name.toLowerCase().endsWith(".png")) {
+        rmSync(join(mapDir, name));
       }
     }
   }
 
   const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
-  const depthReconstructionFilter = getDepthReconstructionFilterGraph();
+  const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, mapName);
   runOrThrow(
     "ffmpeg",
     [
@@ -850,10 +933,10 @@ function exportDebugDepthMaps(framesDir: string, debugDir: string, cleanExisting
       "-vsync",
       "0",
       "-filter_complex",
-      depthReconstructionFilter,
+      reconstructionFilter,
       "-map",
       "[out]",
-      join(depthDir, "depth_%06d.png"),
+      join(mapDir, `${mapName}_%06d.png`),
     ],
     false
   );
@@ -984,6 +1067,7 @@ function main(): void {
   const framesDir = join(videoDir, "images");
   const masksDir = join(videoDir, "masks");
   const depthDir = join(videoDir, "depth");
+  const normalDir = join(videoDir, "normal");
   const colmapDir = join(videoDir);
   const debugDir = opts.debugDir
     ? (isAbsolute(opts.debugDir) ? opts.debugDir : join(videoDir, opts.debugDir))
@@ -995,15 +1079,24 @@ function main(): void {
   console.log(`Debug mode: ${opts.debug ? "on" : "off"}`);
   console.log(`Center data: ${opts.centerData ? "on" : "off"}`);
   console.log(`Extract depth: ${opts.extractDepth ? "on" : "off"}`);
+  console.log(`Extract normals: ${opts.extractNormals ? "on" : "off"}`);
   console.log(`Frame rate: ${GLOBAL_FRAME_RATE ?? "(process all frames)"}`);
+  console.log(`Greenscreen mask: ${opts.greenscreenColor ?? "off"}`);
   if (debugDir) {
     console.log(`Debug strip export dir: ${debugDir}`);
   }
 
+  const { width, height } = getVideoDimensions(opts.videoPath);
+  const normalPanelOffsetFromRight = opts.extractDepth ? 1 : 0;
+  const extractedMapPanelCount = (opts.extractNormals ? 1 : 0) + (opts.extractDepth ? 1 : 0);
+
   extractFrames(opts.videoPath, framesDir, opts.cleanFrames);
-  exportFrameMasks(framesDir, masksDir, opts.cleanFrames, opts.extractDepth);
+  exportFrameMasks(framesDir, masksDir, opts.cleanFrames, extractedMapPanelCount, opts.greenscreenColor);
+  if (opts.extractNormals) {
+    exportPackedPanelMaps(framesDir, normalDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal", "normal");
+  }
   if (opts.extractDepth) {
-    exportDepthMaps(framesDir, depthDir, opts.cleanFrames);
+    exportPackedPanelMaps(framesDir, depthDir, opts.cleanFrames, width, height, 0, "depth", "depth");
   }
 
   const framePaths = listFramePaths(framesDir);
@@ -1013,14 +1106,16 @@ function main(): void {
 
   if (debugDir) {
     exportDebugStrips(framesDir, debugDir, opts.cleanFrames);
+    if (opts.extractNormals) {
+      exportDebugPackedPanelMaps(framesDir, debugDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal");
+    }
     if (opts.extractDepth) {
-      exportDebugDepthMaps(framesDir, debugDir, opts.cleanFrames);
+      exportDebugPackedPanelMaps(framesDir, debugDir, opts.cleanFrames, width, height, 0, "depth");
     }
   }
 
   const metadataByFrame = decodeAllFrameMetadata(framesDir, framePaths.length);
 
-  const { width, height } = getVideoDimensions(opts.videoPath);
   mkdirSync(colmapDir, { recursive: true });
   const firstIntrinsics = metadataByFrame[0]?.photoIntrinsics;
 
@@ -1214,6 +1309,9 @@ function main(): void {
   }
   if (opts.extractDepth) {
     console.log(`Wrote depth maps to ${depthDir}`);
+  }
+  if (opts.extractNormals) {
+    console.log(`Wrote normal maps to ${normalDir}`);
   }
   console.log(`Wrote ${join(colmapDir, "cameras.txt")}`);
   console.log(`Wrote ${join(colmapDir, "images.txt")}`);

@@ -32,6 +32,7 @@ type CliOptions = {
   extractNormals: boolean;
   fps?: number | undefined;
   greenscreenColor?: string;
+  extractAllCameras: boolean;
 };
 
 // Pixel and cell layout for the metadata strip (bottom of each frame).
@@ -76,7 +77,7 @@ function usage(): never {
   console.error(
     [
       "Usage:",
-      "  bun run extract-frames-to-colmap.ts <videoPath> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--greenscreen ['#00ff00']]",
+      "  bun run extract-frames-to-colmap.ts <videoPath> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--extract-all-cameras] [--greenscreen ['#00ff00']]",
       "",
       "Requirements:",
       "  - ffmpeg in PATH",
@@ -105,6 +106,7 @@ function parseArgs(argv: string[]): CliOptions {
   let extractNormals = false;
   let fps: number | undefined;
   let greenscreenColor: string | undefined;
+  let extractAllCameras = false;
 
   for (let i = 3; i < argv.length; i++) {
     const arg = argv[i];
@@ -131,6 +133,11 @@ function parseArgs(argv: string[]): CliOptions {
 
     if (arg === "--extract-normals") {
       extractNormals = true;
+      continue;
+    }
+
+    if (arg === "--extract-all-cameras") {
+      extractAllCameras = true;
       continue;
     }
 
@@ -201,6 +208,7 @@ function parseArgs(argv: string[]): CliOptions {
     extractNormals,
     fps,
     greenscreenColor,
+    extractAllCameras,
   };
 }
 
@@ -1040,11 +1048,11 @@ function computeCentroid(points: Vec3[]): Vec3 {
   return scaleVec3(sum, 1 / points.length);
 }
 
-function toColmapCameraLine(
+function toColmapCameraDefinition(
   width: number,
   height: number,
   fovDeg: number,
-  intrinsics?: { fx: number; fy: number; cx: number; cy: number }
+  intrinsics?: FrameMetadata["photoIntrinsics"]
 ): string {
   const fovRad = (fovDeg * Math.PI) / 180.0;
   const fallbackFx = width / (2.0 * Math.tan(fovRad / 2.0));
@@ -1052,7 +1060,59 @@ function toColmapCameraLine(
   const fy = intrinsics && Number.isFinite(intrinsics.fy) && intrinsics.fy > 0 ? intrinsics.fy : fx;
   const cx = intrinsics && Number.isFinite(intrinsics.cx) ? intrinsics.cx : width / 2.0;
   const cy = intrinsics && Number.isFinite(intrinsics.cy) ? intrinsics.cy : height / 2.0;
-  return `1 PINHOLE ${width} ${height} ${fx.toFixed(8)} ${fy.toFixed(8)} ${cx.toFixed(8)} ${cy.toFixed(8)}`;
+  return `PINHOLE ${width} ${height} ${fx.toFixed(8)} ${fy.toFixed(8)} ${cx.toFixed(8)} ${cy.toFixed(8)}`;
+}
+
+function toColmapCameraLine(cameraId: number, definition: string): string {
+  return `${cameraId} ${definition}`;
+}
+
+export function buildColmapCameraAssignments(
+  metadataByFrame: readonly FrameMetadata[],
+  keptFrameIndices: readonly number[],
+  width: number,
+  height: number,
+  fovDeg: number,
+  extractAllCameras: boolean
+): { cameraLines: string[]; cameraIdByFrameIndex: Array<number | undefined> } {
+  const cameraIdByFrameIndex: Array<number | undefined> = Array(metadataByFrame.length);
+
+  for (const frameIndex of keptFrameIndices) {
+    if (!metadataByFrame[frameIndex]) {
+      throw new Error(`Missing decoded metadata for frame index ${frameIndex + 1}`);
+    }
+  }
+
+  if (!extractAllCameras) {
+    const definition = toColmapCameraDefinition(width, height, fovDeg, metadataByFrame[0]?.photoIntrinsics);
+    for (const frameIndex of keptFrameIndices) {
+      cameraIdByFrameIndex[frameIndex] = 1;
+    }
+    return {
+      cameraLines: [toColmapCameraLine(1, definition)],
+      cameraIdByFrameIndex,
+    };
+  }
+
+  const cameraIdByDefinition = new Map<string, number>();
+  const cameraLines: string[] = [];
+  for (const frameIndex of keptFrameIndices) {
+    const definition = toColmapCameraDefinition(
+      width,
+      height,
+      fovDeg,
+      metadataByFrame[frameIndex]?.photoIntrinsics
+    );
+    let cameraId = cameraIdByDefinition.get(definition);
+    if (cameraId === undefined) {
+      cameraId = cameraLines.length + 1;
+      cameraIdByDefinition.set(definition, cameraId);
+      cameraLines.push(toColmapCameraLine(cameraId, definition));
+    }
+    cameraIdByFrameIndex[frameIndex] = cameraId;
+  }
+
+  return { cameraLines, cameraIdByFrameIndex };
 }
 
 function main(): void {
@@ -1080,6 +1140,7 @@ function main(): void {
   console.log(`Center data: ${opts.centerData ? "on" : "off"}`);
   console.log(`Extract depth: ${opts.extractDepth ? "on" : "off"}`);
   console.log(`Extract normals: ${opts.extractNormals ? "on" : "off"}`);
+  console.log(`Extract all cameras: ${opts.extractAllCameras ? "on" : "off"}`);
   console.log(`Frame rate: ${GLOBAL_FRAME_RATE ?? "(process all frames)"}`);
   console.log(`Greenscreen mask: ${opts.greenscreenColor ?? "off"}`);
   if (debugDir) {
@@ -1117,15 +1178,6 @@ function main(): void {
   const metadataByFrame = decodeAllFrameMetadata(framesDir, framePaths.length);
 
   mkdirSync(colmapDir, { recursive: true });
-  const firstIntrinsics = metadataByFrame[0]?.photoIntrinsics;
-
-  const camerasTxt = [
-    "# Camera list with one line of data per camera:",
-    "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]",
-    "# Number of cameras: 1",
-    toColmapCameraLine(width, height, opts.fovDeg, firstIntrinsics),
-    "",
-  ].join("\n");
 
   // imagesLines will be created after trimming logic so header matches kept frames
 
@@ -1217,6 +1269,22 @@ function main(): void {
     return validFrameIndices.slice(0, (trimFromIndex as number) + 1);
   })();
 
+  const { cameraLines, cameraIdByFrameIndex } = buildColmapCameraAssignments(
+    metadataByFrame,
+    keptFrameIndices,
+    width,
+    height,
+    opts.fovDeg,
+    opts.extractAllCameras
+  );
+  const camerasTxt = [
+    "# Camera list with one line of data per camera:",
+    "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]",
+    `# Number of cameras: ${cameraLines.length}`,
+    ...cameraLines,
+    "",
+  ].join("\n");
+
   const imagesLines: string[] = [
     "# Image list with two lines of data per image:",
     "#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME",
@@ -1258,6 +1326,10 @@ function main(): void {
 
     const imageId = i + 1;
     const imageName = relative(videoDir, framePath).split("\\").join("/");
+    const cameraId = cameraIdByFrameIndex[i];
+    if (cameraId === undefined) {
+      throw new Error(`Missing camera ID for frame index ${i + 1}`);
+    }
 
     imagesLines.push(
       [
@@ -1269,7 +1341,7 @@ function main(): void {
         tcw.x.toFixed(10),
         tcw.y.toFixed(10),
         tcw.z.toFixed(10),
-        1,
+        cameraId,
         imageName,
       ].join(" ")
     );

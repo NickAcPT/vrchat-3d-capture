@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -22,7 +22,7 @@ type Pose = {
 };
 
 type CliOptions = {
-  videoPath: string;
+  inputPath: string;
   cleanFrames: boolean;
   fovDeg: number;
   debug: boolean;
@@ -33,6 +33,13 @@ type CliOptions = {
   fps?: number | undefined;
   greenscreenColor?: string;
   extractAllCameras: boolean;
+};
+
+type FrameSet = {
+  kind: "video" | "image-folder";
+  framesDir: string;
+  framePaths: readonly string[];
+  imagePaths: readonly string[];
 };
 
 // Pixel and cell layout for the metadata strip (bottom of each frame).
@@ -66,6 +73,15 @@ const POSITION_BYTE_COUNT = POSITION_COMPONENT_COUNT * POSITION_COMPONENT_STRIDE
 const PHOTO_QUAT_BYTE_OFFSET = POSITION_BYTE_OFFSET + POSITION_BYTE_COUNT; // quaternion follows position
 const QUAT_COMPONENT_COUNT = 4; // x,y,z,w
 const PHOTO_QUAT_BYTE_COUNT = QUAT_COMPONENT_COUNT * POSITION_COMPONENT_STRIDE;
+const SUPPORTED_IMAGE_EXTENSIONS: Record<string, true> = {
+  ".png": true,
+  ".jpg": true,
+  ".jpeg": true,
+  ".webp": true,
+  ".bmp": true,
+  ".tif": true,
+  ".tiff": true,
+};
 const PHOTO_INTRINSICS_BYTE_OFFSET = PHOTO_QUAT_BYTE_OFFSET + PHOTO_QUAT_BYTE_COUNT; // intrinsics follow quaternion
 
 let DEBUG_MODE = false;
@@ -77,7 +93,7 @@ function usage(): never {
   console.error(
     [
       "Usage:",
-      "  bun run extract-frames-to-colmap.ts <videoPath> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--extract-all-cameras] [--greenscreen ['#00ff00']]",
+      "  bun run extract-frames-to-colmap.ts <video-or-images-folder> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--extract-all-cameras] [--greenscreen ['#00ff00']]",
       "",
       "Requirements:",
       "  - ffmpeg in PATH",
@@ -92,11 +108,11 @@ function parseArgs(argv: string[]): CliOptions {
     usage();
   }
 
-  const inputVideoPath = argv[2];
-  if (!inputVideoPath) {
+  const inputPathArg = argv[2];
+  if (!inputPathArg) {
     usage();
   }
-  const videoPath = resolve(inputVideoPath);
+  const inputPath = resolve(inputPathArg);
   let cleanFrames = true;
   let fovDeg = 60;
   let debug = false;
@@ -198,7 +214,7 @@ function parseArgs(argv: string[]): CliOptions {
   }
 
   return {
-    videoPath,
+    inputPath,
     cleanFrames,
     fovDeg,
     debug,
@@ -294,14 +310,18 @@ function runText(command: string, args: string[]): string {
   return output.toString("utf8").trim();
 }
 
-function ensureVideoExists(videoPath: string): void {
-  const st = statSync(videoPath, { throwIfNoEntry: false });
-  if (!st || !st.isFile()) {
-    throw new Error(`Video file does not exist: ${videoPath}`);
+function getInputKind(inputPath: string): "video" | "image-folder" {
+  const st = statSync(inputPath, { throwIfNoEntry: false });
+  if (st?.isFile()) {
+    return "video";
   }
+  if (st?.isDirectory()) {
+    return "image-folder";
+  }
+  throw new Error(`Input must be a video file or image folder: ${inputPath}`);
 }
 
-function getVideoDimensions(videoPath: string): { width: number; height: number } {
+function getMediaDimensions(mediaPath: string): { width: number; height: number } {
   const out = runText("ffprobe", [
     "-v",
     "error",
@@ -311,7 +331,7 @@ function getVideoDimensions(videoPath: string): { width: number; height: number 
     "stream=width,height",
     "-of",
     "csv=s=x:p=0",
-    videoPath,
+    mediaPath,
   ]);
 
   const [wStr, hStr] = out.split("x");
@@ -319,7 +339,7 @@ function getVideoDimensions(videoPath: string): { width: number; height: number 
   const height = Number(hStr);
 
   if (!Number.isFinite(width) || !Number.isFinite(height)) {
-    throw new Error(`Could not parse video dimensions from ffprobe output: ${out}`);
+    throw new Error(`Could not parse media dimensions for ${mediaPath} from ffprobe output: ${out}`);
   }
 
   return { width, height };
@@ -351,6 +371,25 @@ function extractFrames(videoPath: string, framesDir: string, cleanFrames: boolea
       "-vsync",
       "0",
       join(framesDir, "frame_%06d.png"),
+    ],
+    false
+  );
+}
+
+function runSingleImageFfmpeg(inputPath: string, outputPath: string, processingArgs: readonly string[]): void {
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      inputPath,
+      ...processingArgs,
+      "-frames:v",
+      "1",
+      outputPath,
     ],
     false
   );
@@ -430,7 +469,7 @@ function buildMaskFilter(excludedMapPanelCount: number, greenscreenColor?: strin
 }
 
 function exportFrameMasks(
-  framesDir: string,
+  frameSet: FrameSet,
   masksDir: string,
   cleanExisting: boolean,
   excludedMapPanelCount: number,
@@ -438,10 +477,34 @@ function exportFrameMasks(
 ): void {
   mkdirSync(masksDir, { recursive: true });
 
+  if (frameSet.kind === "image-folder") {
+    if (cleanExisting) {
+      for (const name of readdirSync(frameSet.framesDir)) {
+        if (name.toLowerCase().endsWith(".mask.png")) {
+          rmSync(join(frameSet.framesDir, name));
+        }
+      }
+      for (const name of readdirSync(masksDir)) {
+        if (name.toLowerCase().endsWith(".mask.png")) {
+          rmSync(join(masksDir, name));
+        }
+      }
+    }
+
+    const maskFilter = buildMaskFilter(excludedMapPanelCount, greenscreenColor);
+    for (const imagePath of frameSet.imagePaths) {
+      const maskName = `${basename(imagePath)}.mask.png`;
+      const imageMaskPath = join(frameSet.framesDir, maskName);
+      runSingleImageFfmpeg(imagePath, imageMaskPath, ["-vf", maskFilter]);
+      copyFileSync(imageMaskPath, join(masksDir, maskName));
+    }
+    return;
+  }
+
   if (cleanExisting) {
-    for (const name of readdirSync(framesDir)) {
+    for (const name of readdirSync(frameSet.framesDir)) {
       if (name.toLowerCase().endsWith(".mask.png")) {
-        rmSync(join(framesDir, name));
+        rmSync(join(frameSet.framesDir, name));
       }
     }
     for (const name of readdirSync(masksDir)) {
@@ -465,12 +528,12 @@ function exportFrameMasks(
         "-start_number",
         "1",
         "-i",
-        join(framesDir, "frame_%06d.png"),
+        join(frameSet.framesDir, "frame_%06d.png"),
         "-vsync",
         "0",
         "-vf",
         maskFilter,
-        join(framesDir, "frame_%06d.mask.png"),
+        join(frameSet.framesDir, "frame_%06d.mask.png"),
       ],
       false
     );
@@ -490,7 +553,7 @@ function exportFrameMasks(
         "-start_number",
         "1",
         "-i",
-        join(framesDir, "frame_%06d.png"),
+        join(frameSet.framesDir, "frame_%06d.png"),
         "-vsync",
         "0",
         "-vf",
@@ -503,7 +566,7 @@ function exportFrameMasks(
 }
 
 function exportPackedPanelMaps(
-  framesDir: string,
+  frameSet: FrameSet,
   outputDir: string,
   cleanExisting: boolean,
   finalWidth: number,
@@ -514,10 +577,30 @@ function exportPackedPanelMaps(
 ): void {
   mkdirSync(outputDir, { recursive: true });
 
+  if (frameSet.kind === "image-folder") {
+    if (cleanExisting) {
+      for (const name of readdirSync(outputDir)) {
+        if (name.toLowerCase().endsWith(`.${frameSuffix}.png`)) {
+          rmSync(join(outputDir, name));
+        }
+      }
+    }
+
+    const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, outputPrefix);
+    for (const framePath of frameSet.framePaths) {
+      runSingleImageFfmpeg(
+        framePath,
+        join(outputDir, `${basename(framePath)}.${frameSuffix}.png`),
+        ["-filter_complex", reconstructionFilter, "-map", "[out]"]
+      );
+    }
+    return;
+  }
+
   if (cleanExisting) {
-    for (const name of readdirSync(framesDir)) {
+    for (const name of readdirSync(frameSet.framesDir)) {
       if (name.toLowerCase().endsWith(`.${frameSuffix}.png`)) {
-        rmSync(join(framesDir, name));
+        rmSync(join(frameSet.framesDir, name));
       }
     }
 
@@ -541,14 +624,14 @@ function exportPackedPanelMaps(
       "-start_number",
       "1",
       "-i",
-      join(framesDir, "frame_%06d.png"),
+      join(frameSet.framesDir, "frame_%06d.png"),
       "-vsync",
       "0",
       "-filter_complex",
       reconstructionFilter,
       "-map",
       "[out]",
-      join(framesDir, `frame_%06d.${frameSuffix}.png`),
+      join(frameSet.framesDir, `frame_%06d.${frameSuffix}.png`),
     ],
     false
   );
@@ -564,7 +647,7 @@ function exportPackedPanelMaps(
       "-start_number",
       "1",
       "-i",
-      join(framesDir, "frame_%06d.png"),
+      join(frameSet.framesDir, "frame_%06d.png"),
       "-vsync",
       "0",
       "-filter_complex",
@@ -582,6 +665,37 @@ function listFramePaths(framesDir: string): string[] {
     .filter((name) => name.startsWith("frame_") && name.toLowerCase().endsWith(".png") && !name.toLowerCase().endsWith(".mask.png") && !name.toLowerCase().endsWith(".depth.png") && !name.toLowerCase().endsWith(".normal.png"))
     .sort((a, b) => a.localeCompare(b))
     .map((name) => join(framesDir, name));
+}
+
+function listFolderFramePaths(folderPath: string): string[] {
+  const framePaths = readdirSync(folderPath, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && SUPPORTED_IMAGE_EXTENSIONS[extname(entry.name).toLowerCase()])
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b))
+    .map((name) => join(folderPath, name));
+
+  if (framePaths.length === 0) {
+    throw new Error(`No supported image files found in folder: ${folderPath}`);
+  }
+  return framePaths;
+}
+
+function exportFolderFrames(sourceFramePaths: readonly string[], framesDir: string, cleanExisting: boolean): string[] {
+  mkdirSync(framesDir, { recursive: true });
+
+  if (cleanExisting) {
+    for (const entry of readdirSync(framesDir, { withFileTypes: true })) {
+      if (entry.isFile() && SUPPORTED_IMAGE_EXTENSIONS[extname(entry.name).toLowerCase()]) {
+        rmSync(join(framesDir, entry.name));
+      }
+    }
+  }
+
+  return sourceFramePaths.map((sourceFramePath) => {
+    const imagePath = join(framesDir, basename(sourceFramePath));
+    copyFileSync(sourceFramePath, imagePath);
+    return imagePath;
+  });
 }
 
 function sampleCellRgba(rawRgba: Buffer, cellIndex: number, rowIndex: number): [number, number, number, number] {
@@ -823,7 +937,13 @@ export function exportMetadataStripImage(imagePath: string, outputPath: string):
   ], false);
 }
 
-function decodeAllFrameMetadata(framesDir: string, frameCount: number): FrameMetadata[] {
+function decodeAllFrameMetadata(frameSet: FrameSet): FrameMetadata[] {
+  if (frameSet.kind === "image-folder") {
+    return frameSet.framePaths.map((framePath) =>
+      decodeFrameMetadataStrip(extractMetadataStripRaw(framePath), basename(framePath))
+    );
+  }
+
   const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
   const raw = runOrThrow(
     "ffmpeg",
@@ -835,7 +955,7 @@ function decodeAllFrameMetadata(framesDir: string, frameCount: number): FrameMet
       "-start_number",
       "1",
       "-i",
-      join(framesDir, "frame_%06d.png"),
+      join(frameSet.framesDir, "frame_%06d.png"),
       "-vf",
       `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT},format=rgba`,
       "-f",
@@ -852,9 +972,9 @@ function decodeAllFrameMetadata(framesDir: string, frameCount: number): FrameMet
   }
 
   const decodedCount = Math.floor(raw.length / stripBytes);
-  if (decodedCount !== frameCount) {
+  if (decodedCount !== frameSet.framePaths.length) {
     throw new Error(
-      `Decoded metadata frame count (${decodedCount}) does not match extracted frame count (${frameCount}).`
+      `Decoded metadata frame count (${decodedCount}) does not match frame count (${frameSet.framePaths.length}).`
     );
   }
 
@@ -867,45 +987,58 @@ function decodeAllFrameMetadata(framesDir: string, frameCount: number): FrameMet
   return rows;
 }
 
-function exportDebugStrips(framesDir: string, debugDir: string, cleanExisting: boolean): void {
+function exportDebugStrips(frameSet: FrameSet, debugDir: string, cleanExisting: boolean): void {
   const stripDir = join(debugDir, "strips");
   mkdirSync(stripDir, { recursive: true });
 
   if (cleanExisting) {
     for (const name of readdirSync(stripDir)) {
-      if (name.toLowerCase().endsWith(".png")) {
+      if (
+        frameSet.kind === "image-folder"
+          ? name.toLowerCase().endsWith(".strip.png")
+          : name.toLowerCase().endsWith(".png")
+      ) {
         rmSync(join(stripDir, name));
       }
     }
   }
 
-  {
-    const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
-    runOrThrow(
-      "ffmpeg",
-      [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        ...frArgs,
-        "-start_number",
-        "1",
-        "-i",
-        join(framesDir, "frame_%06d.png"),
-        "-vsync",
-        "0",
-        "-vf",
-        `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`,
-        join(stripDir, "strip_%06d.png"),
-      ],
-      false
-    );
+  if (frameSet.kind === "image-folder") {
+    for (const framePath of frameSet.framePaths) {
+      runSingleImageFfmpeg(
+        framePath,
+        join(stripDir, `${basename(framePath)}.strip.png`),
+        ["-vf", `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`]
+      );
+    }
+    return;
   }
+
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(frameSet.framesDir, "frame_%06d.png"),
+      "-vsync",
+      "0",
+      "-vf",
+      `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`,
+      join(stripDir, "strip_%06d.png"),
+    ],
+    false
+  );
 }
 
 function exportDebugPackedPanelMaps(
-  framesDir: string,
+  frameSet: FrameSet,
   debugDir: string,
   cleanExisting: boolean,
   finalWidth: number,
@@ -918,14 +1051,29 @@ function exportDebugPackedPanelMaps(
 
   if (cleanExisting) {
     for (const name of readdirSync(mapDir)) {
-      if (name.startsWith(`${mapName}_`) && name.toLowerCase().endsWith(".png")) {
+      if (
+        frameSet.kind === "image-folder"
+          ? name.toLowerCase().endsWith(`.${mapName}.png`)
+          : name.startsWith(`${mapName}_`) && name.toLowerCase().endsWith(".png")
+      ) {
         rmSync(join(mapDir, name));
       }
     }
   }
 
-  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
   const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, mapName);
+  if (frameSet.kind === "image-folder") {
+    for (const framePath of frameSet.framePaths) {
+      runSingleImageFfmpeg(
+        framePath,
+        join(mapDir, `${basename(framePath)}.${mapName}.png`),
+        ["-filter_complex", reconstructionFilter, "-map", "[out]"]
+      );
+    }
+    return;
+  }
+
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
   runOrThrow(
     "ffmpeg",
     [
@@ -937,7 +1085,7 @@ function exportDebugPackedPanelMaps(
       "-start_number",
       "1",
       "-i",
-      join(framesDir, "frame_%06d.png"),
+      join(frameSet.framesDir, "frame_%06d.png"),
       "-vsync",
       "0",
       "-filter_complex",
@@ -1118,22 +1266,49 @@ export function buildColmapCameraAssignments(
 function main(): void {
   const argv = typeof Bun !== "undefined" ? Bun.argv : process.argv;
   const opts = parseArgs(argv);
+  const inputKind = getInputKind(opts.inputPath);
+  if (inputKind === "image-folder" && opts.fps !== undefined) {
+    throw new Error("--fps is only supported for video input.");
+  }
+
   DEBUG_MODE = opts.debug;
   GLOBAL_FRAME_RATE = opts.fps;
-  ensureVideoExists(opts.videoPath);
 
-  const videoDir = dirname(opts.videoPath);
-  const videoStem = basename(opts.videoPath, extname(opts.videoPath));
-  const framesDir = join(videoDir, "images");
-  const masksDir = join(videoDir, "masks");
-  const depthDir = join(videoDir, "depth");
-  const normalDir = join(videoDir, "normal");
-  const colmapDir = join(videoDir);
+  const outputRoot = dirname(opts.inputPath);
+  const inputStem =
+    inputKind === "video" ? basename(opts.inputPath, extname(opts.inputPath)) : basename(opts.inputPath);
+  const framesDir = join(outputRoot, "images");
+  const masksDir = join(outputRoot, "masks");
+  const depthDir = join(outputRoot, "depth");
+  const normalDir = join(outputRoot, "normal");
+  const colmapDir = outputRoot;
   const debugDir = opts.debugDir
-    ? (isAbsolute(opts.debugDir) ? opts.debugDir : join(videoDir, opts.debugDir))
+    ? (isAbsolute(opts.debugDir) ? opts.debugDir : join(outputRoot, opts.debugDir))
     : undefined;
+  const folderFramePaths = inputKind === "image-folder" ? listFolderFramePaths(opts.inputPath) : undefined;
 
-  console.log(`Video: ${opts.videoPath}`);
+  if (inputKind === "image-folder") {
+    const normalizedInputPath = resolve(opts.inputPath);
+    const generatedDirs = [
+      framesDir,
+      masksDir,
+      ...(opts.extractDepth ? [depthDir] : []),
+      ...(opts.extractNormals ? [normalDir] : []),
+      ...(debugDir ? [debugDir] : []),
+    ];
+    if (
+      generatedDirs.some((generatedDir) => {
+        const normalizedGeneratedDir = resolve(generatedDir);
+        return process.platform === "win32"
+          ? normalizedGeneratedDir.toLowerCase() === normalizedInputPath.toLowerCase()
+          : normalizedGeneratedDir === normalizedInputPath;
+      })
+    ) {
+      throw new Error(`Input image folder conflicts with generated output directory: ${opts.inputPath}`);
+    }
+  }
+
+  console.log(`${inputKind === "video" ? "Input video" : "Input image folder"}: ${opts.inputPath}`);
   console.log(`Frames dir: ${framesDir}`);
   console.log(`COLMAP dir: ${colmapDir}`);
   console.log(`Debug mode: ${opts.debug ? "on" : "off"}`);
@@ -1147,35 +1322,72 @@ function main(): void {
     console.log(`Debug strip export dir: ${debugDir}`);
   }
 
-  const { width, height } = getVideoDimensions(opts.videoPath);
+  let width: number;
+  let height: number;
+  let frameSet: FrameSet;
+  if (inputKind === "video") {
+    ({ width, height } = getMediaDimensions(opts.inputPath));
+    extractFrames(opts.inputPath, framesDir, opts.cleanFrames);
+    const framePaths = listFramePaths(framesDir);
+    if (framePaths.length === 0) {
+      throw new Error("No frames were found.");
+    }
+    frameSet = { kind: "video", framesDir, framePaths, imagePaths: framePaths };
+  } else {
+    let expectedWidth: number | undefined;
+    let expectedHeight: number | undefined;
+    for (const framePath of folderFramePaths as readonly string[]) {
+      const dimensions = getMediaDimensions(framePath);
+      if (
+        !Number.isInteger(dimensions.width) ||
+        !Number.isInteger(dimensions.height) ||
+        dimensions.width < STRIP_WIDTH ||
+        dimensions.height < STRIP_HEIGHT
+      ) {
+        throw new Error(
+          `Image is too small for metadata strip: ${framePath} is ${dimensions.width}x${dimensions.height}; minimum is ${STRIP_WIDTH}x${STRIP_HEIGHT}`
+        );
+      }
+      if (expectedWidth === undefined || expectedHeight === undefined) {
+        expectedWidth = dimensions.width;
+        expectedHeight = dimensions.height;
+      } else if (dimensions.width !== expectedWidth || dimensions.height !== expectedHeight) {
+        throw new Error(
+          `Image dimensions do not match first frame: ${framePath} is ${dimensions.width}x${dimensions.height}; expected ${expectedWidth}x${expectedHeight}`
+        );
+      }
+    }
+    width = expectedWidth as number;
+    height = expectedHeight as number;
+    const framePaths = folderFramePaths as readonly string[];
+    const imagePaths = exportFolderFrames(framePaths, framesDir, opts.cleanFrames);
+    frameSet = { kind: "image-folder", framesDir, framePaths, imagePaths };
+  }
+
+  const framePaths = frameSet.framePaths;
+  const imagePaths = frameSet.imagePaths;
   const normalPanelOffsetFromRight = opts.extractDepth ? 1 : 0;
   const extractedMapPanelCount = (opts.extractNormals ? 1 : 0) + (opts.extractDepth ? 1 : 0);
 
-  extractFrames(opts.videoPath, framesDir, opts.cleanFrames);
-  exportFrameMasks(framesDir, masksDir, opts.cleanFrames, extractedMapPanelCount, opts.greenscreenColor);
+  exportFrameMasks(frameSet, masksDir, opts.cleanFrames, extractedMapPanelCount, opts.greenscreenColor);
   if (opts.extractNormals) {
-    exportPackedPanelMaps(framesDir, normalDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal", "normal");
+    exportPackedPanelMaps(frameSet, normalDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal", "normal");
   }
   if (opts.extractDepth) {
-    exportPackedPanelMaps(framesDir, depthDir, opts.cleanFrames, width, height, 0, "depth", "depth");
-  }
-
-  const framePaths = listFramePaths(framesDir);
-  if (framePaths.length === 0) {
-    throw new Error("No frames were extracted.");
+    exportPackedPanelMaps(frameSet, depthDir, opts.cleanFrames, width, height, 0, "depth", "depth");
   }
 
   if (debugDir) {
-    exportDebugStrips(framesDir, debugDir, opts.cleanFrames);
+    exportDebugStrips(frameSet, debugDir, opts.cleanFrames);
     if (opts.extractNormals) {
-      exportDebugPackedPanelMaps(framesDir, debugDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal");
+      exportDebugPackedPanelMaps(frameSet, debugDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal");
     }
     if (opts.extractDepth) {
-      exportDebugPackedPanelMaps(framesDir, debugDir, opts.cleanFrames, width, height, 0, "depth");
+      exportDebugPackedPanelMaps(frameSet, debugDir, opts.cleanFrames, width, height, 0, "depth");
     }
   }
 
-  const metadataByFrame = decodeAllFrameMetadata(framesDir, framePaths.length);
+  const metadataByFrame = decodeAllFrameMetadata(frameSet);
 
   mkdirSync(colmapDir, { recursive: true });
 
@@ -1236,37 +1448,41 @@ function main(): void {
     );
   }
 
-  // Trim trailing frames that share the same camera pose (keep first of the stationary tail)
-  const makePoseKey = (meta: FrameMetadata, index: number, centerOffsetLocal: Vec3) => {
-    const rawPose = choosePose(meta);
-    const centered = opts.centerData ? subVec3(rawPose.cameraPositionWorld, centerOffsetLocal) : rawPose.cameraPositionWorld;
-    const normalizedPos = { x: centered.x, y: -centered.y, z: centered.z };
-    const q = normalizeQuat(rawPose.cameraRotationWorld);
-    // stringify with limited precision to allow small numeric noise
-    const pStr = `${normalizedPos.x.toFixed(6)},${normalizedPos.y.toFixed(6)},${normalizedPos.z.toFixed(6)}`;
-    const qStr = `${q.x.toFixed(6)},${q.y.toFixed(6)},${q.z.toFixed(6)},${q.w.toFixed(6)}`;
-    return `${pStr}|${qStr}`;
-  };
-
-  const allPoseKeys = validFrameIndices.map((frameIndex) => makePoseKey(metadataByFrame[frameIndex] as FrameMetadata, frameIndex, centerOffset));
-  // Walk backward to find start index of final run of identical pose keys
-  let trimFromIndex: number | null = null;
-  if (allPoseKeys.length > 1) {
-    let j = allPoseKeys.length - 1;
-    while (j > 0 && allPoseKeys[j] === allPoseKeys[j - 1]) {
-      j--;
+  const keptFrameIndices = (() => {
+    if (frameSet.kind !== "video") {
+      return [...validFrameIndices];
     }
-    // if j is not the last index, there was a tail of duplicates starting at j
-    if (j < allPoseKeys.length - 1) {
-      trimFromIndex = j; // keep this one, drop indices > j
-      if (DEBUG_MODE) {
-        console.log(`Trimming ${allPoseKeys.length - 1 - j} trailing duplicate frames, keeping frame ${j + 1}`);
+
+    // Trim trailing frames that share the same camera pose (keep first of the stationary tail)
+    const makePoseKey = (meta: FrameMetadata, centerOffsetLocal: Vec3) => {
+      const rawPose = choosePose(meta);
+      const centered = opts.centerData ? subVec3(rawPose.cameraPositionWorld, centerOffsetLocal) : rawPose.cameraPositionWorld;
+      const normalizedPos = { x: centered.x, y: -centered.y, z: centered.z };
+      const q = normalizeQuat(rawPose.cameraRotationWorld);
+      // stringify with limited precision to allow small numeric noise
+      const pStr = `${normalizedPos.x.toFixed(6)},${normalizedPos.y.toFixed(6)},${normalizedPos.z.toFixed(6)}`;
+      const qStr = `${q.x.toFixed(6)},${q.y.toFixed(6)},${q.z.toFixed(6)},${q.w.toFixed(6)}`;
+      return `${pStr}|${qStr}`;
+    };
+    const allPoseKeys = validFrameIndices.map((frameIndex) =>
+      makePoseKey(metadataByFrame[frameIndex] as FrameMetadata, centerOffset)
+    );
+    let trimFromIndex: number | null = null;
+    if (allPoseKeys.length > 1) {
+      let j = allPoseKeys.length - 1;
+      while (j > 0 && allPoseKeys[j] === allPoseKeys[j - 1]) {
+        j--;
+      }
+      if (j < allPoseKeys.length - 1) {
+        trimFromIndex = j;
+        if (DEBUG_MODE) {
+          console.log(`Trimming ${allPoseKeys.length - 1 - j} trailing duplicate frames, keeping frame ${j + 1}`);
+        }
       }
     }
-  }
-  const keptFrameIndices = (() => {
-    if (trimFromIndex === null) return [...validFrameIndices];
-    return validFrameIndices.slice(0, (trimFromIndex as number) + 1);
+    return trimFromIndex === null
+      ? [...validFrameIndices]
+      : validFrameIndices.slice(0, trimFromIndex + 1);
   })();
 
   const { cameraLines, cameraIdByFrameIndex } = buildColmapCameraAssignments(
@@ -1324,8 +1540,12 @@ function main(): void {
     };
     const { qcw, tcw } = worldToCameraPose(pose.cameraPositionWorld, pose.cameraRotationWorld);
 
+    const imagePath = imagePaths[i];
+    if (!imagePath) {
+      throw new Error(`Missing output image path for frame index ${i + 1}`);
+    }
     const imageId = i + 1;
-    const imageName = relative(videoDir, framePath).split("\\").join("/");
+    const imageName = relative(outputRoot, imagePath).split("\\").join("/");
     const cameraId = cameraIdByFrameIndex[i];
     if (cameraId === undefined) {
       throw new Error(`Missing camera ID for frame index ${i + 1}`);
@@ -1373,9 +1593,9 @@ function main(): void {
   writeFileSync(join(colmapDir, "cameras.txt"), camerasTxt, "utf8");
   writeFileSync(join(colmapDir, "images.txt"), `${imagesLines.join("\n")}\n`, "utf8");
   writeFileSync(join(colmapDir, "points3D.txt"), points3DTxt, "utf8");
-  writeFileSync(join(colmapDir, `${videoStem}.decoded.json`), JSON.stringify(debugRows, null, 2), "utf8");
+  writeFileSync(join(colmapDir, `${inputStem}.decoded.json`), JSON.stringify(debugRows, null, 2), "utf8");
 
-  console.log(`Extracted ${framePaths.length} frames (wrote ${keptFrameIndices.length} images).`);
+  console.log(`Processed ${framePaths.length} frames (wrote ${keptFrameIndices.length} images).`);
   if (skippedFrames.length > 0) {
     console.log(`Skipped ${skippedFrames.length} frame(s) with invalid decoded poses.`);
   }
@@ -1388,7 +1608,7 @@ function main(): void {
   console.log(`Wrote ${join(colmapDir, "cameras.txt")}`);
   console.log(`Wrote ${join(colmapDir, "images.txt")}`);
   console.log(`Wrote ${join(colmapDir, "points3D.txt")}`);
-  console.log(`Wrote ${join(colmapDir, `${videoStem}.decoded.json`)}`);
+  console.log(`Wrote ${join(colmapDir, `${inputStem}.decoded.json`)}`);
 }
 
 if (import.meta.main) {

@@ -32,6 +32,7 @@ type CliOptions = {
   extractNormals: boolean;
   fps?: number | undefined;
   greenscreenColor?: string;
+  weirdColourFix: boolean;
   extractAllCameras: boolean;
 };
 
@@ -93,7 +94,7 @@ function usage(): never {
   console.error(
     [
       "Usage:",
-      "  bun run extract-frames-to-colmap.ts <video-or-images-folder> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--extract-all-cameras] [--greenscreen ['#00ff00']]",
+      "  bun run extract-frames-to-colmap.ts <video-or-images-folder> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--extract-all-cameras] [--greenscreen ['#00ff00']] [--weird-colour-fix]",
       "",
       "Requirements:",
       "  - ffmpeg in PATH",
@@ -122,6 +123,7 @@ function parseArgs(argv: string[]): CliOptions {
   let extractNormals = false;
   let fps: number | undefined;
   let greenscreenColor: string | undefined;
+  let weirdColourFix = false;
   let extractAllCameras = false;
 
   for (let i = 3; i < argv.length; i++) {
@@ -154,6 +156,11 @@ function parseArgs(argv: string[]): CliOptions {
 
     if (arg === "--extract-all-cameras") {
       extractAllCameras = true;
+      continue;
+    }
+
+    if (arg === "--weird-colour-fix") {
+      weirdColourFix = true;
       continue;
     }
 
@@ -224,6 +231,7 @@ function parseArgs(argv: string[]): CliOptions {
     extractNormals,
     fps,
     greenscreenColor,
+    weirdColourFix,
     extractAllCameras,
   };
 }
@@ -345,7 +353,12 @@ function getMediaDimensions(mediaPath: string): { width: number; height: number 
   return { width, height };
 }
 
-function extractFrames(videoPath: string, framesDir: string, cleanFrames: boolean): void {
+function extractFrames(
+  videoPath: string,
+  framesDir: string,
+  cleanFrames: boolean,
+  weirdColourFix: boolean
+): void {
   mkdirSync(framesDir, { recursive: true });
 
   if (cleanFrames) {
@@ -356,7 +369,14 @@ function extractFrames(videoPath: string, framesDir: string, cleanFrames: boolea
     }
   }
 
-  const vfArgs = GLOBAL_FRAME_RATE ? ["-vf", `fps=${GLOBAL_FRAME_RATE}`] : [];
+  const filters = [
+    ...(weirdColourFix
+      ? ["scale=in_color_matrix=bt709:out_color_matrix=bt709:in_range=pc:out_range=pc,format=rgb24"]
+      : []),
+    ...(GLOBAL_FRAME_RATE ? [`fps=${GLOBAL_FRAME_RATE}`] : []),
+  ];
+  const vfArgs = filters.length > 0 ? ["-vf", filters.join(",")] : [];
+  const pixelFormatArgs = weirdColourFix ? ["-pix_fmt", "rgb24"] : [];
 
   runOrThrow(
     "ffmpeg",
@@ -368,6 +388,7 @@ function extractFrames(videoPath: string, framesDir: string, cleanFrames: boolea
       "-i",
       videoPath,
       ...vfArgs,
+      ...pixelFormatArgs,
       "-vsync",
       "0",
       join(framesDir, "frame_%06d.png"),
@@ -1271,6 +1292,10 @@ function main(): void {
     throw new Error("--fps is only supported for video input.");
   }
 
+  if (inputKind === "image-folder" && opts.weirdColourFix) {
+    throw new Error("--weird-colour-fix is only supported for video input.");
+  }
+
   DEBUG_MODE = opts.debug;
   GLOBAL_FRAME_RATE = opts.fps;
 
@@ -1318,6 +1343,7 @@ function main(): void {
   console.log(`Extract all cameras: ${opts.extractAllCameras ? "on" : "off"}`);
   console.log(`Frame rate: ${GLOBAL_FRAME_RATE ?? "(process all frames)"}`);
   console.log(`Greenscreen mask: ${opts.greenscreenColor ?? "off"}`);
+  console.log(`Weird colour fix: ${opts.weirdColourFix ? "BT.709 full-range" : "off"}`);
   if (debugDir) {
     console.log(`Debug strip export dir: ${debugDir}`);
   }
@@ -1327,7 +1353,7 @@ function main(): void {
   let frameSet: FrameSet;
   if (inputKind === "video") {
     ({ width, height } = getMediaDimensions(opts.inputPath));
-    extractFrames(opts.inputPath, framesDir, opts.cleanFrames);
+    extractFrames(opts.inputPath, framesDir, opts.cleanFrames, opts.weirdColourFix);
     const framePaths = listFramePaths(framesDir);
     if (framePaths.length === 0) {
       throw new Error("No frames were found.");

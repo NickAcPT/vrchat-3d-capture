@@ -1,0 +1,211 @@
+<!doctype html><meta charset="utf-8" /><title>Skybox Mask Preview</title
+><style>
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    background: #090c12;
+    color: #e5ecfa;
+    font:
+      14px system-ui,
+      sans-serif;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    min-height: 100vh;
+  }
+  main {
+    display: grid;
+    place-items: center;
+    padding: 18px;
+  }
+  canvas {
+    width: min(100%, 1100px);
+    height: auto;
+    aspect-ratio: 16/9;
+    background: #000;
+    border: 1px solid #33445e;
+  }
+  aside {
+    padding: 18px;
+    background: #111925;
+    border-left: 1px solid #33445e;
+  }
+  h1 {
+    font-size: 17px;
+    margin: 0 0 8px;
+  }
+  p {
+    font-size: 12px;
+    line-height: 1.5;
+    color: #b8c8df;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: 92px 1fr auto;
+    gap: 8px;
+    align-items: center;
+    margin: 12px 0;
+  }
+  input {
+    width: 100%;
+  }
+  output {
+    width: 7ch;
+    text-align: right;
+    font:
+      12px ui-monospace,
+      monospace;
+    color: #9fc5ff;
+  }
+  button {
+    width: 100%;
+    padding: 9px;
+    border: 1px solid #4f7bb8;
+    border-radius: 4px;
+    background: #24466f;
+    color: #fff;
+    font: inherit;
+    cursor: pointer;
+  }
+  .reset {
+    width: auto;
+    padding: 4px 7px;
+    background: #182b43;
+  }
+  button:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+  select {
+    width: 100%;
+    background: #0d1420;
+    color: #fff;
+    border: 1px solid #4f617d;
+    padding: 6px;
+  }
+  #status {
+    min-height: 36px;
+    color: #9fca8e;
+  }
+  @media (max-width: 800px) {
+    body {
+      display: block;
+    }
+    aside {
+      border: 0;
+      border-top: 1px solid #33445e;
+    }
+  }
+</style>
+<main><canvas id="preview"></canvas></main>
+<aside>
+  <h1>Skybox mask preview</h1>
+  <p>
+    Red marks pixels that will be masked. Sky overlay blends the
+    camera-projected equirectangular sky over non-matching pixels; use it to
+    align the sky with the original frame. Tolerance controls the red match
+    mask.
+  </p>
+  <label>Frame<select id="frame"></select></label>
+  <div class="row">
+    <label>Tolerance</label
+    ><input id="tolerance" type="range" min="0" max="50" /><output></output>
+  </div>
+  <div class="row">
+    <label>Sky overlay</label
+    ><input id="overlay" type="range" min="0" max="100" value="0" /><output
+      >0%</output
+    >
+  </div>
+  <div class="row">
+    <label>Sky horizon<button class="reset" type="button" data-reset="horizon">Reset</button></label
+    ><input id="horizon" type="range" min="-45" max="45" step="0.1" /><output></output>
+  </div>
+  <div class="row">
+    <label
+      >Sky yaw
+      <button class="reset" type="button" data-reset="yaw">Reset</button></label
+    ><input
+      id="yaw"
+      type="range"
+      step="0.01"
+      min="-180"
+      max="180"
+    /><output></output>
+  </div>
+  <div class="row">
+    <label
+      >Sky pitch
+      <button class="reset" type="button" data-reset="pitch">
+        Reset
+      </button></label
+    ><input
+      id="pitch"
+      type="range"
+      step="0.01"
+      min="-90"
+      max="90"
+    /><output></output>
+  </div>
+  <div class="row">
+    <label
+      >Sky roll
+      <button class="reset" type="button" data-reset="roll">
+        Reset
+      </button></label
+    ><input
+      id="roll"
+      type="range"
+      step="0.01"
+      min="-90"
+      max="90"
+    /><output></output>
+  </div>
+  <div class="row">
+    <label
+      >Sky X
+      <button class="reset" type="button" data-reset="x">Reset</button></label
+    ><input
+      id="x"
+      type="range"
+      min="-0.1"
+      max="0.1"
+      step="0.0001"
+    /><output></output>
+  </div>
+  <div class="row">
+    <label
+      >Sky Y
+      <button class="reset" type="button" data-reset="y">Reset</button></label
+    ><input
+      id="y"
+      type="range"
+      min="-0.1"
+      max="0.1"
+      step="0.0001"
+    /><output></output>
+  </div>
+  <div class="row">
+    <label
+      >Sky Z
+      <button class="reset" type="button" data-reset="z">Reset</button></label
+    ><input
+      id="z"
+      type="range"
+      min="-0.1"
+      max="0.1"
+      step="0.0001"
+    /><output></output>
+  </div>
+  <button id="rotation-lock" type="button" aria-pressed="false">
+    Rotation: unlocked
+  </button>
+  <button id="position-lock" type="button" aria-pressed="true">
+    Position: locked
+  </button>
+  <button id="auto">Auto-find rotation</button
+  ><button id="confirm">Confirm and apply to all images</button>
+  <p id="status">Loading preview…</p>
+</aside>
+<script src="/preview.js"></script>

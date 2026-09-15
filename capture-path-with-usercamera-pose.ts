@@ -103,7 +103,7 @@ async function setCameraDataHud(path: string, enabled: boolean): Promise<void> {
 function validateCalibrationMetadata(metadata: FrameMetadata): void {
   const { fx: fxOrig, fy: fyOrig, cx, cy } = metadata.photoIntrinsics;
   const {fx: fx, fy: fy} = {fx: Math.abs(fxOrig), fy: Math.abs(fyOrig)};
-  if (![fx, fy, cx, cy, metadata.clipNear, metadata.clipFar].every(Number.isFinite) || fx <= 0 || fy <= 0) {
+  if (![fx, fy, cx, cy].every(Number.isFinite) || fx <= 0 || fy <= 0) {
     throw new Error("Calibration frame did not contain valid camera intrinsics");
   }
 }
@@ -363,8 +363,6 @@ async function writeColmapProject(
       photoPos: cameraPositionWorld,
       photoRot: cameraRotationWorld,
       photoIntrinsics: calibration.photoIntrinsics,
-      clipNear: calibration.clipNear,
-      clipFar: calibration.clipFar,
       centerOffset: center,
       colmapWorldToCamera: { qcw, tcw },
     });

@@ -14,8 +14,6 @@ export type FrameMetadata = {
     cx: number;
     cy: number;
   };
-  clipNear: number;
-  clipFar: number;
 };
 
 type Pose = {
@@ -95,7 +93,7 @@ export function decodeDepthRgb12(red: number, green: number, blue: number): numb
   return (highByte * 16 + lowNibble) / 4095;
 }
 
-// Position/quat/intrinsics/clip-plane byte layout within the decoded payload bytes
+// Position/quat/intrinsics byte layout within the decoded payload bytes
 const POSITION_COMPONENT_COUNT = 3; // x,y,z
 const POSITION_COMPONENT_STRIDE = 4; // bytes per float
 const POSITION_BYTE_OFFSET = 0; // position starts at byte 0 in payload
@@ -104,8 +102,6 @@ const PHOTO_QUAT_BYTE_OFFSET = POSITION_BYTE_OFFSET + POSITION_BYTE_COUNT; // qu
 const QUAT_COMPONENT_COUNT = 4; // x,y,z,w
 const PHOTO_QUAT_BYTE_COUNT = QUAT_COMPONENT_COUNT * POSITION_COMPONENT_STRIDE;
 const PHOTO_INTRINSICS_BYTE_OFFSET = PHOTO_QUAT_BYTE_OFFSET + PHOTO_QUAT_BYTE_COUNT; // intrinsics follow quaternion
-const CLIP_NEAR_BYTE_OFFSET = PHOTO_INTRINSICS_BYTE_OFFSET + 4 * POSITION_COMPONENT_STRIDE;
-const CLIP_FAR_BYTE_OFFSET = CLIP_NEAR_BYTE_OFFSET + POSITION_COMPONENT_STRIDE;
 const SUPPORTED_IMAGE_EXTENSIONS: Record<string, true> = {
   ".png": true,
   ".jpg": true,
@@ -946,8 +942,6 @@ export function decodeFrameMetadataStripDebug(raw: Buffer, sourceName: string): 
       cx: readFloatComp(PHOTO_INTRINSICS_BYTE_OFFSET + 2 * POSITION_COMPONENT_STRIDE),
       cy: readFloatComp(PHOTO_INTRINSICS_BYTE_OFFSET + 3 * POSITION_COMPONENT_STRIDE),
     },
-    clipNear: readFloatComp(CLIP_NEAR_BYTE_OFFSET),
-    clipFar: readFloatComp(CLIP_FAR_BYTE_OFFSET),
   };
 
   return {

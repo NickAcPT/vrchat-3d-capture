@@ -26,6 +26,7 @@ This repo includes:
 - `CameraHUD.unitypackage`: Unity package for the capture HUD - This includes the quad that has the shader applied, and a prefab that can be dropped into the scene.
 - `CameraShader.shader`: a copy of the shader that embeds camera metadata into captured images.
 - `extract-frames-to-colmap.ts`: video-to-COLMAP conversion script.
+- `capture-path-with-usercamera-pose.ts`: capture an automatically generated user-camera path and write its images and COLMAP project.
 
 ### Caveats
 
@@ -53,4 +54,9 @@ Extract the frames and generate a COLMAP model + extract depth maps from the vid
 
 ```powershell
 bun run .\extract-frames-to-colmap.ts "C:\path\to\capture.mp4" --extract-depth
+```
+
+Capture an automatically generated user-camera path through the local VRChat API:
+```powershell
+bun run .\capture-path-with-usercamera-pose.ts
 ```

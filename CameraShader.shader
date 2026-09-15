@@ -120,7 +120,9 @@ Shader "NickAc/CameraDataHUD"
 
             uint GetPayloadByte(uint byteIndex,
                                 float3 photoPos,
-                                float4 photoRot)
+                                float4 photoRot,
+                                float clipNear,
+                                float clipFar)
             {
                 uint floatIndex = byteIndex / 4u;
                 uint subByte = byteIndex % 4u;
@@ -141,16 +143,21 @@ Shader "NickAc/CameraDataHUD"
                 else if (floatIndex == 9u) f = _ScreenParams.x * 0.5; // Principal point cx
                 else if (floatIndex == 10u) f = _ScreenParams.y * 0.5; // Principal point cy
 
+                else if (floatIndex == 11u) f = clipNear; // Near clipping plane
+                else if (floatIndex == 12u) f = clipFar; // Far clipping plane
+
                 return GetFloatByte(EncodeFloatRGBA_VRChatHUD(f), subByte);
             }
 
             uint GetPayloadBit(uint bitIndex,
                                float3 photoPos,
-                               float4 photoRot)
+                               float4 photoRot,
+                               float clipNear,
+                               float clipFar)
             {
                 uint byteIndex = bitIndex / 8u;
                 uint bitInByte = 7u - (bitIndex % 8u);
-                uint payloadByte = GetPayloadByte(byteIndex, photoPos, photoRot);
+                uint payloadByte = GetPayloadByte(byteIndex, photoPos, photoRot, clipNear, clipFar);
                 return (payloadByte >> bitInByte) & 1u;
             }
             
@@ -290,7 +297,7 @@ Shader "NickAc/CameraDataHUD"
 
                 static const float kMetadataCellSizePx = 8.0;
                 static const float2 kEncodeOriginTopLeftPx = float2(0.0, 0.0);
-                static const float kPayloadFloatCount = 11.0; // 3 floats for position + 4 for quaternion + 4 for fx/fy/cx/cy
+                static const float kPayloadFloatCount = 13.0; // 3 floats for position + 4 for quaternion + 4 for fx/fy/cx/cy + 2 for clip planes
                 static const float kPayloadByteCount = kPayloadFloatCount * 4.0;
                 static const float kPayloadBitCount = kPayloadByteCount * 8.0;
                 static const float kEncodeCellCountX = 8.0;
@@ -300,13 +307,18 @@ Shader "NickAc/CameraDataHUD"
                 // Each row encodes one payload byte.
                 // Each cell is a single bit: white=1, black=0.
                 //
-                // Payload layout (rows 0..43):
+                // Payload layout (rows 0..51):
                 // bytes 0..11: photo xyz as raw IEEE754 float bytes
                 // bytes 12..27: photo quaternion x/y/z/w as raw IEEE754 float bytes
                 // bytes 28..31: horizontal focal length fx
                 // bytes 32..35: vertical focal length fy
                 // bytes 36..39: principal point cx
                 // bytes 40..43: principal point cy
+                // bytes 44..47: near clipping plane
+                // bytes 48..51: far clipping plane
+
+                float clipNear = max(_ProjectionParams.y, 0.00006103515625);
+                float clipFar = max(_ProjectionParams.z, clipNear * 1.001);
 
                 float xFromLeft = i.pos.x;
                 float yFromTop;
@@ -340,12 +352,11 @@ Shader "NickAc/CameraDataHUD"
                 {
                     static const float3 tPhotoPos = float3(700.0, 800.0, 900.0); // TESTING
                     static const float4 tPhotoRot = float4(0.5, 0.5, 0.5, 0.5); // TESTING
-                    uint bit = GetPayloadBit(bitIndex, tPhotoPos, tPhotoRot);
+                    uint bit = GetPayloadBit(bitIndex, tPhotoPos, tPhotoRot, clipNear, clipFar);
                     float bit01 = bit != 0u ? 1.0 : 0.0;
                     return float4(bit01, bit01, bit01, 1.0);
                 }
-
-                uint bit = GetPayloadBit(bitIndex, _VRChatPhotoCameraPos, _VRChatPhotoCameraRot);
+                uint bit = GetPayloadBit(bitIndex, _VRChatPhotoCameraPos, _VRChatPhotoCameraRot, clipNear, clipFar);
                 float bit01 = bit != 0u ? 1.0 : 0.0;
                 return float4(bit01, bit01, bit01, 1.0);
             }

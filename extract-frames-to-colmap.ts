@@ -14,6 +14,8 @@ export type FrameMetadata = {
     cx: number;
     cy: number;
   };
+  clipNear: number;
+  clipFar: number;
 };
 
 type Pose = {
@@ -48,7 +50,7 @@ type FrameSet = {
 export const CELL_SIZE = 8; // pixels per cell side
 
 // Payload layout (how many floats/bytes/bits are encoded in a strip)
-export const PAYLOAD_FLOAT_COUNT = 11; // number of 32-bit floats encoded
+export const PAYLOAD_FLOAT_COUNT = 11; // position + quaternion + intrinsics
 export const PAYLOAD_BYTE_COUNT = PAYLOAD_FLOAT_COUNT * 4; // bytes
 export const PAYLOAD_BIT_COUNT = PAYLOAD_BYTE_COUNT * 8; // bits
 
@@ -66,7 +68,34 @@ export const STRIP_HEIGHT = CELL_SIZE * STRIP_ROW_COUNT; // pixels tall the stri
 export const DEPTH_SEGMENT_COUNT = 3;
 export const DEPTH_CROP_FRACTION = 1 / DEPTH_SEGMENT_COUNT; // fraction of width used per reconstructed map
 
-// Position/quat/intrinsics byte layout within the decoded payload bytes
+
+// Depth is a 12-bit logarithmic value. The upper eight bits are carried in
+// luma; the lower four bits are carried by a zero-luma red/blue residual.
+// Chroma loss therefore degrades precision to eight bits instead of destroying
+// the depth signal.
+function decodeSrgbChannel(value: number): number {
+  const srgb = Math.max(0, Math.min(255, value)) / 255;
+  return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+}
+
+export function decodeDepthRgb12(red: number, green: number, blue: number): number {
+  const linearRed = decodeSrgbChannel(red);
+  const linearGreen = decodeSrgbChannel(green);
+  const linearBlue = decodeSrgbChannel(blue);
+  const luma = Math.max(0, Math.min(1, 0.2126 * linearRed + 0.7152 * linearGreen + 0.0722 * linearBlue));
+  const highByte = Math.round(luma * 255);
+  if (highByte === 0) return 0;
+  if (highByte === 255) return 1;
+
+  const chromaAmplitude = Math.min(luma, 1 - luma) / 2.94459833795;
+  if (chromaAmplitude <= 0) return highByte * 16 / 4095;
+
+  const chroma = Math.max(-1, Math.min(1, (linearRed - linearGreen) / chromaAmplitude));
+  const lowNibble = Math.round((chroma * 0.5 + 0.5) * 15);
+  return (highByte * 16 + lowNibble) / 4095;
+}
+
+// Position/quat/intrinsics/clip-plane byte layout within the decoded payload bytes
 const POSITION_COMPONENT_COUNT = 3; // x,y,z
 const POSITION_COMPONENT_STRIDE = 4; // bytes per float
 const POSITION_BYTE_OFFSET = 0; // position starts at byte 0 in payload
@@ -74,6 +103,9 @@ const POSITION_BYTE_COUNT = POSITION_COMPONENT_COUNT * POSITION_COMPONENT_STRIDE
 const PHOTO_QUAT_BYTE_OFFSET = POSITION_BYTE_OFFSET + POSITION_BYTE_COUNT; // quaternion follows position
 const QUAT_COMPONENT_COUNT = 4; // x,y,z,w
 const PHOTO_QUAT_BYTE_COUNT = QUAT_COMPONENT_COUNT * POSITION_COMPONENT_STRIDE;
+const PHOTO_INTRINSICS_BYTE_OFFSET = PHOTO_QUAT_BYTE_OFFSET + PHOTO_QUAT_BYTE_COUNT; // intrinsics follow quaternion
+const CLIP_NEAR_BYTE_OFFSET = PHOTO_INTRINSICS_BYTE_OFFSET + 4 * POSITION_COMPONENT_STRIDE;
+const CLIP_FAR_BYTE_OFFSET = CLIP_NEAR_BYTE_OFFSET + POSITION_COMPONENT_STRIDE;
 const SUPPORTED_IMAGE_EXTENSIONS: Record<string, true> = {
   ".png": true,
   ".jpg": true,
@@ -83,7 +115,6 @@ const SUPPORTED_IMAGE_EXTENSIONS: Record<string, true> = {
   ".tif": true,
   ".tiff": true,
 };
-const PHOTO_INTRINSICS_BYTE_OFFSET = PHOTO_QUAT_BYTE_OFFSET + PHOTO_QUAT_BYTE_COUNT; // intrinsics follow quaternion
 
 let DEBUG_MODE = false;
 let GLOBAL_FRAME_RATE: number | undefined = undefined;
@@ -436,7 +467,8 @@ function getMapReconstructionFilterGraph(
   finalWidth: number,
   finalHeight: number,
   panelOffsetFromRight: number,
-  labelBase: string
+  labelBase: string,
+  scaleFlags: "bilinear" | "neighbor"
 ): string {
   if (!Number.isInteger(finalWidth) || finalWidth <= 0 || !Number.isInteger(finalHeight) || finalHeight <= 0) {
     throw new Error(`Map output dimensions must be positive integers, got ${finalWidth}x${finalHeight}`);
@@ -456,7 +488,7 @@ function getMapReconstructionFilterGraph(
     `[0:v]crop=${dims.width}:${dims.height}:${sourceX}:0,split=${DEPTH_SEGMENT_COUNT}${packedLabels}`,
     ...segmentFilters,
     `${segmentOutputs}hstack=inputs=${DEPTH_SEGMENT_COUNT}[${labelBase}]`,
-    `[${labelBase}]scale=${finalWidth}:${finalHeight}:flags=bilinear[out]`,
+    `[${labelBase}]scale=${finalWidth}:${finalHeight}:flags=${scaleFlags}[out]`,
   ].join(";");
 }
 
@@ -594,7 +626,8 @@ function exportPackedPanelMaps(
   finalHeight: number,
   panelOffsetFromRight: number,
   frameSuffix: string,
-  outputPrefix: string
+  outputPrefix: string,
+  scaleFlags: "bilinear" | "neighbor"
 ): void {
   mkdirSync(outputDir, { recursive: true });
 
@@ -607,7 +640,7 @@ function exportPackedPanelMaps(
       }
     }
 
-    const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, outputPrefix);
+    const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, outputPrefix, scaleFlags);
     for (const framePath of frameSet.framePaths) {
       runSingleImageFfmpeg(
         framePath,
@@ -633,7 +666,7 @@ function exportPackedPanelMaps(
   }
 
   const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
-  const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, outputPrefix);
+  const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, outputPrefix, scaleFlags);
   runOrThrow(
     "ffmpeg",
     [
@@ -913,6 +946,8 @@ export function decodeFrameMetadataStripDebug(raw: Buffer, sourceName: string): 
       cx: readFloatComp(PHOTO_INTRINSICS_BYTE_OFFSET + 2 * POSITION_COMPONENT_STRIDE),
       cy: readFloatComp(PHOTO_INTRINSICS_BYTE_OFFSET + 3 * POSITION_COMPONENT_STRIDE),
     },
+    clipNear: readFloatComp(CLIP_NEAR_BYTE_OFFSET),
+    clipFar: readFloatComp(CLIP_FAR_BYTE_OFFSET),
   };
 
   return {
@@ -1065,7 +1100,8 @@ function exportDebugPackedPanelMaps(
   finalWidth: number,
   finalHeight: number,
   panelOffsetFromRight: number,
-  mapName: string
+  mapName: string,
+  scaleFlags: "bilinear" | "neighbor"
 ): void {
   const mapDir = join(debugDir, mapName);
   mkdirSync(mapDir, { recursive: true });
@@ -1082,7 +1118,7 @@ function exportDebugPackedPanelMaps(
     }
   }
 
-  const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, mapName);
+  const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, mapName, scaleFlags);
   if (frameSet.kind === "image-folder") {
     for (const framePath of frameSet.framePaths) {
       runSingleImageFfmpeg(
@@ -1126,7 +1162,7 @@ function choosePose(meta: FrameMetadata): Pose {
   return { cameraPositionWorld: meta.photoPos, cameraRotationWorld: meta.photoRot };
 }
 
-function worldToCameraPose(camWorldPos: Vec3, camWorldRot: Quat): { qcw: Quat; tcw: Vec3 } {
+export function worldToCameraPose(camWorldPos: Vec3, camWorldRot: Quat): { qcw: Quat; tcw: Vec3 } {
   // COLMAP images.txt expects world-to-camera transform:
   // X_cam = R_cw * X_world + t_cw
   // Given camera world pose (R_wc, C), R_cw = R_wc^T and t_cw = -R_cw * C.
@@ -1217,7 +1253,7 @@ function computeCentroid(points: Vec3[]): Vec3 {
   return scaleVec3(sum, 1 / points.length);
 }
 
-function toColmapCameraDefinition(
+export function toColmapCameraDefinition(
   width: number,
   height: number,
   fovDeg: number,
@@ -1397,19 +1433,19 @@ function main(): void {
 
   exportFrameMasks(frameSet, masksDir, opts.cleanFrames, extractedMapPanelCount, opts.greenscreenColor);
   if (opts.extractNormals) {
-    exportPackedPanelMaps(frameSet, normalDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal", "normal");
+    exportPackedPanelMaps(frameSet, normalDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal", "normal", "bilinear");
   }
   if (opts.extractDepth) {
-    exportPackedPanelMaps(frameSet, depthDir, opts.cleanFrames, width, height, 0, "depth", "depth");
+    exportPackedPanelMaps(frameSet, depthDir, opts.cleanFrames, width, height, 0, "depth", "depth", "neighbor");
   }
 
   if (debugDir) {
     exportDebugStrips(frameSet, debugDir, opts.cleanFrames);
     if (opts.extractNormals) {
-      exportDebugPackedPanelMaps(frameSet, debugDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal");
+      exportDebugPackedPanelMaps(frameSet, debugDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal", "bilinear");
     }
     if (opts.extractDepth) {
-      exportDebugPackedPanelMaps(frameSet, debugDir, opts.cleanFrames, width, height, 0, "depth");
+      exportDebugPackedPanelMaps(frameSet, debugDir, opts.cleanFrames, width, height, 0, "depth", "neighbor");
     }
   }
 
@@ -1605,6 +1641,7 @@ function main(): void {
         qcw,
         tcw,
       },
+      metadata: meta,
     });
   }
 

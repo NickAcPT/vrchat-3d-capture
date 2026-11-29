@@ -58,6 +58,23 @@
       monospace;
     color: #9fc5ff;
   }
+  .toggle {
+    display: flex;
+    gap: 8px;
+    align-items: start;
+    margin: 12px 0;
+    color: #d7e4f7;
+  }
+  .toggle input {
+    width: auto;
+    margin: 3px 0 0;
+  }
+  .toggle small {
+    display: block;
+    margin-top: 3px;
+    color: #b8c8df;
+    line-height: 1.4;
+  }
   button {
     width: 100%;
     padding: 9px;
@@ -112,6 +129,10 @@
     <label>Tolerance</label
     ><input id="tolerance" type="range" min="0" max="50" /><output></output>
   </div>
+  <label class="toggle"
+    ><input id="cleanup" type="checkbox" />
+    <span>Clean isolated sky matches<small>Removes a match only when it has fewer than two orthogonal matched neighbours. Non-matches are never filled, preserving thin foreground lines.</small></span>
+  </label>
   <div class="row">
     <label>Sky overlay</label
     ><input id="overlay" type="range" min="0" max="100" value="0" /><output

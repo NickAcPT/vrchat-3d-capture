@@ -61,30 +61,38 @@ const createProgram = (gl) => {
     "uniform vec2 uDepthAnchor;",
     "uniform bool uHasDepth;",
     "uniform bool uHasDepthAnchor;",
+    "uniform bool uCleanup;",
     "uniform bool uStatisticsPass;",
     "varying vec2 vUv;",
     "const float PI = 3.141592653589793;",
-    "void main() {",
-    "  vec2 pixel = vUv * uImageSize;",
+    "float skyMatchAt(vec2 uv) {",
+    "  vec2 pixel = uv * uImageSize;",
     "  vec3 cameraRay = normalize(vec3((pixel.x - uPrincipalPoint.x) / uFocalLength.x, (pixel.y - uPrincipalPoint.y) / uFocalLength.y, 1.0));",
     "  vec3 skyRay = normalize(uWorldToSky * (uCameraToWorld * cameraRay) + uSkyOffset);",
     "  float aboveSkyHorizon = step(uHorizon, skyRay.y);",
     "  float skyU = 0.5 + atan(skyRay.x, -skyRay.z) / (2.0 * PI);",
     "  float skyV = 0.5 + asin(clamp(skyRay.y, -1.0, 1.0)) / PI;",
-    "  vec3 sourceColor = texture2D(uSource, vUv).rgb;",
-    "  vec3 skyColor = texture2D(uSky, vec2(skyU, 1.0 - skyV)).rgb;",
-    "  vec3 colorDifference = sourceColor - skyColor;",
+    "  vec3 colorDifference = texture2D(uSource, uv).rgb - texture2D(uSky, vec2(skyU, 1.0 - skyV)).rgb;",
     "  float luminanceDifference = dot(colorDifference, vec3(0.3333333333));",
     "  vec3 chromaDifference = colorDifference - vec3(luminanceDifference);",
     "  float skyDifference = sqrt(dot(chromaDifference, chromaDifference) + 0.1875 * luminanceDifference * luminanceDifference) / 1.73205080757;",
-    "  float skyMatch = step(skyDifference, uTolerance);",
-    // Zero raw depth is the capture's explicit no-geometry marker. Anchors add a
-    // per-image fitted-depth zero crossing for nonzero invalid depth values.
-    "  float rawDepth = texture2D(uDepth, vUv).r;",
+    "  float rawDepth = texture2D(uDepth, uv).r;",
     "  float rawSky = 1.0 - step(1.0 / 255.0, rawDepth);",
     "  float anchoredSky = 1.0 - step(0.0, dot(uDepthAnchor, vec2(rawDepth, 1.0)));",
     "  float depthAllowsSky = uHasDepth ? max(rawSky, uHasDepthAnchor ? anchoredSky : 0.0) : 1.0;",
-    "  skyMatch *= depthAllowsSky * aboveSkyHorizon;",
+    "  return step(skyDifference, uTolerance) * depthAllowsSky * aboveSkyHorizon;",
+    "}",
+    "void main() {",
+    "  float skyMatch = skyMatchAt(vUv);",
+    "  if (uCleanup && skyMatch > 0.5) {",
+    "    vec2 texel = vec2(1.0) / uImageSize;",
+    "    float neighbors =",
+    "      (vUv.x > texel.x ? skyMatchAt(vUv - vec2(texel.x, 0.0)) : 0.0) +",
+    "      (vUv.x < 1.0 - texel.x ? skyMatchAt(vUv + vec2(texel.x, 0.0)) : 0.0) +",
+    "      (vUv.y > texel.y ? skyMatchAt(vUv - vec2(0.0, texel.y)) : 0.0) +",
+    "      (vUv.y < 1.0 - texel.y ? skyMatchAt(vUv + vec2(0.0, texel.y)) : 0.0);",
+    "    skyMatch *= step(1.5, neighbors);",
+    "  }",
     "  float retained = skyMatch > 0.5 ? 0.50196078431 : texture2D(uPriorMask, vUv).r;",
     "  gl_FragColor = uStatisticsPass ? vec4(retained, skyMatch, 0.0, 1.0) : vec4(vec3(retained), 1.0);",
     "}",
@@ -151,6 +159,7 @@ const locations = {
   hasDepth: gl.getUniformLocation(program, "uHasDepth"),
   hasDepthAnchor: gl.getUniformLocation(program, "uHasDepthAnchor"),
   statisticsPass: gl.getUniformLocation(program, "uStatisticsPass"),
+  cleanup: gl.getUniformLocation(program, "uCleanup"),
 };
 const sourceTexture = gl.createTexture();
 const skyTexture = gl.createTexture();
@@ -213,6 +222,7 @@ window.applySkyboxMask = async (task) => {
   gl.uniform1i(locations.hasDepth, depthImage ? 1 : 0);
   gl.uniform1i(locations.statisticsPass, 1);
   gl.uniform1i(locations.hasDepthAnchor, task.depthAnchor ? 1 : 0);
+  gl.uniform1i(locations.cleanup, task.cleanup ? 1 : 0);
   gl.drawArrays(gl.TRIANGLES, 0, 6);
   gl.finish();
   const statistics = new Uint8Array(width * height * 4);

@@ -31,6 +31,7 @@ type Options = {
   y: number;
   z: number;
   horizon: number;
+  cleanup: boolean;
   preview: boolean;
 };
 
@@ -60,6 +61,7 @@ type MaskTask = {
   y: number;
   z: number;
   horizon: number;
+  cleanup: boolean;
 };
 
 type MaskResult = {
@@ -124,6 +126,7 @@ Options:
   --sky-y <unit>        Fine skybox Y displacement; default: 0.
   --sky-z <unit>        Fine skybox Z displacement; default: 0.
   --sky-horizon <degrees> Sky latitude cutoff for masks; default: 0.
+  --cleanup-matches     Remove isolated sky-match speckles; default: off.
 
 Outputs:
   skybox-equirectangular-final.png, .webp, and .exr in the project folder.
@@ -152,6 +155,7 @@ function parseOptions(arguments_: string[]): Options {
   let y = 0;
   let z = 0;
   let horizon = 0;
+  let cleanup = false;
   let preview = false;
   let positionalSkyboxConsumed = false;
 
@@ -165,6 +169,10 @@ function parseOptions(arguments_: string[]): Options {
     }
     if (argument === "--preview") {
       preview = true;
+      continue;
+    }
+    if (argument === "--cleanup-matches") {
+      cleanup = true;
       continue;
     }
     const value = rest[++index];
@@ -194,6 +202,7 @@ function parseOptions(arguments_: string[]): Options {
     y,
     z,
     horizon,
+    cleanup,
     preview,
   };
 }
@@ -265,7 +274,7 @@ function cameraToThreeWorld({ qw, qx, qy, qz }: RegisteredImage): number[] {
   return [r00, r10, r20, -r01, -r11, -r21, -r02, -r12, -r22];
 }
 
-type PreviewSettings = Pick<Options, "tolerance" | "yaw" | "pitch" | "roll" | "x" | "y" | "z" | "horizon">;
+type PreviewSettings = Pick<Options, "tolerance" | "yaw" | "pitch" | "roll" | "x" | "y" | "z" | "horizon" | "cleanup">;
 
 function previewSettings(value: unknown): PreviewSettings | null {
   if (!value || typeof value !== "object") return null;
@@ -278,13 +287,15 @@ function previewSettings(value: unknown): PreviewSettings | null {
   const y = Number(candidate.y);
   const z = Number(candidate.z);
   const horizon = Number(candidate.horizon);
+  const cleanup = candidate.cleanup;
   if (!Number.isFinite(tolerance) || tolerance < 0 || tolerance > 1) return null;
   if (!Number.isFinite(yaw) || yaw < -360 || yaw > 360) return null;
   if (!Number.isFinite(pitch) || pitch < -180 || pitch > 180) return null;
   if (!Number.isFinite(roll) || roll < -180 || roll > 180) return null;
   if (![x, y, z].every(Number.isFinite) || Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) > 0.1) return null;
   if (!Number.isFinite(horizon) || horizon < -89 || horizon > 89) return null;
-  return { tolerance, yaw, pitch, roll, x, y, z, horizon };
+  if (typeof cleanup !== "boolean") return null;
+  return { tolerance, yaw, pitch, roll, x, y, z, horizon, cleanup };
 }
 async function confirmPreview(
   options: Options,
@@ -301,7 +312,7 @@ async function confirmPreview(
       if (request.method === "GET" && url.pathname === "/preview.js") return new Response(Bun.file(join(import.meta.dir, "apply-skybox-mask", "preview.js")), { headers: { "content-type": "text/javascript; charset=utf-8" } });
       if (request.method === "GET" && url.pathname === "/api/project") {
         return Response.json({
-          settings: { tolerance: options.tolerance, yaw: options.yaw, pitch: options.pitch, roll: options.roll, x: options.x, y: options.y, z: options.z, horizon: options.horizon },
+          settings: { tolerance: options.tolerance, yaw: options.yaw, pitch: options.pitch, roll: options.roll, x: options.x, y: options.y, z: options.z, horizon: options.horizon, cleanup: options.cleanup },
           images: images.map((image) => {
             const depth = depthMapsByImage?.get(image.name);
             return {
@@ -363,7 +374,7 @@ async function directoryExists(path: string): Promise<boolean> {
 }
 
 function depthPath(projectRoot: string, imageName: string): string {
-  return join(projectRoot, "depth", basename(imageName));
+  return join(projectRoot, "depth", basename(imageName).replaceAll(/frame_/g, "depth_"));
 }
 
 function parseDepthAnchor(value: unknown): DepthAnchor | undefined {
@@ -428,11 +439,9 @@ async function runFfmpeg(args: string[]): Promise<void> {
 async function writeFinalSkyboxFormats(projectRoot: string, png: Uint8Array): Promise<void> {
   const pngPath = join(projectRoot, `${FINAL_SKYBOX_BASENAME}.png`);
   const webpPath = join(projectRoot, `${FINAL_SKYBOX_BASENAME}.webp`);
-  const exrPath = join(projectRoot, `${FINAL_SKYBOX_BASENAME}.exr`);
   await writeAtomically(pngPath, png);
   await Promise.all([
     runFfmpeg(["-i", pngPath, "-frames:v", "1", "-c:v", "libwebp", "-lossless", "1", webpPath]),
-    runFfmpeg(["-i", pngPath, "-frames:v", "1", "-c:v", "exr", "-pix_fmt", "gbrpf32le", exrPath]),
   ]);
 }
 
@@ -528,6 +537,7 @@ async function main(): Promise<void> {
         y: options.y,
         z: options.z,
         horizon: options.horizon,
+        cleanup: options.cleanup,
       };
       const result = await view.evaluate(`applySkyboxMask(${JSON.stringify(task)})`) as MaskResult;
       const comma = result.dataUrl.indexOf(",");

@@ -31,6 +31,9 @@
             : Number(input.value).toFixed(1) + "°";
   }
   const overlay = $("overlay");
+  const cleanup = $("cleanup");
+  cleanup.checked = config.settings.cleanup;
+  cleanup.addEventListener("change", () => draw());
   for (const id of ["rotation-lock", "position-lock"]) {
     const button = $(id);
     button.addEventListener("click", () => {
@@ -89,7 +92,9 @@
     compile(
       gl.FRAGMENT_SHADER,
       [
-        "precision highp float;uniform sampler2D source,sky,depth;uniform mat3 cameraToWorld,worldToSky;uniform vec2 imageSize,focalLength,principalPoint,depthAnchor;uniform float tolerance,overlay,horizon;uniform vec3 skyOffset;uniform bool hasDepth,hasDepthAnchor;varying vec2 v;const float PI=3.141592653589793;void main(){vec2 pixel=v*imageSize;vec3 cameraRay=normalize(vec3((pixel.x-principalPoint.x)/focalLength.x,(pixel.y-principalPoint.y)/focalLength.y,1));vec3 ray=normalize(worldToSky*(cameraToWorld*cameraRay)+skyOffset);float aboveHorizon=step(horizon,ray.y);float u=.5+atan(ray.x,-ray.z)/(2.0*PI);float w=.5+asin(clamp(ray.y,-1.,1.))/PI;vec3 a=texture2D(source,v).rgb,b=texture2D(sky,vec2(u,1.-w)).rgb,d=a-b;float l=dot(d,vec3(.3333333333));vec3 c=d-vec3(l);float e=sqrt(dot(c,c)+.1875*l*l)/1.73205080757;float rawDepth=texture2D(depth,v).r;float rawSky=1.-step(1./255.,rawDepth);float anchoredSky=1.-step(0.,dot(depthAnchor,vec2(rawDepth,1.)));float depthAllowsSky=hasDepth?max(rawSky,hasDepthAnchor?anchoredSky:0.):1.;float match=step(e,tolerance)*depthAllowsSky*aboveHorizon;float alpha=aboveHorizon*(tolerance<0.?depthAllowsSky:mix(overlay,1.,match));gl_FragColor=vec4(mix(b,vec3(1.,.02,.01),match),alpha);}",
+        "precision highp float;uniform sampler2D source,sky,depth;uniform mat3 cameraToWorld,worldToSky;uniform vec2 imageSize,focalLength,principalPoint,depthAnchor;uniform float tolerance,overlay,horizon;uniform vec3 skyOffset;uniform bool hasDepth,hasDepthAnchor,cleanup;varying vec2 v;const float PI=3.141592653589793;",
+        "float matchAt(vec2 uv){vec2 pixel=uv*imageSize;vec3 cameraRay=normalize(vec3((pixel.x-principalPoint.x)/focalLength.x,(pixel.y-principalPoint.y)/focalLength.y,1));vec3 ray=normalize(worldToSky*(cameraToWorld*cameraRay)+skyOffset);float aboveHorizon=step(horizon,ray.y);float u=.5+atan(ray.x,-ray.z)/(2.0*PI);float w=.5+asin(clamp(ray.y,-1.,1.))/PI;vec3 d=texture2D(source,uv).rgb-texture2D(sky,vec2(u,1.-w)).rgb;float l=dot(d,vec3(.3333333333));vec3 c=d-vec3(l);float e=sqrt(dot(c,c)+.1875*l*l)/1.73205080757;float rawDepth=texture2D(depth,uv).r;float rawSky=1.-step(1./255.,rawDepth);float anchoredSky=1.-step(0.,dot(depthAnchor,vec2(rawDepth,1.)));float depthAllowsSky=hasDepth?max(rawSky,hasDepthAnchor?anchoredSky:0.):1.;return step(e,tolerance)*depthAllowsSky*aboveHorizon;}",
+        "void main(){vec2 pixel=v*imageSize;vec3 cameraRay=normalize(vec3((pixel.x-principalPoint.x)/focalLength.x,(pixel.y-principalPoint.y)/focalLength.y,1));vec3 ray=normalize(worldToSky*(cameraToWorld*cameraRay)+skyOffset);float aboveHorizon=step(horizon,ray.y);float u=.5+atan(ray.x,-ray.z)/(2.0*PI);float w=.5+asin(clamp(ray.y,-1.,1.))/PI;vec3 b=texture2D(sky,vec2(u,1.-w)).rgb;float rawDepth=texture2D(depth,v).r;float rawSky=1.-step(1./255.,rawDepth);float anchoredSky=1.-step(0.,dot(depthAnchor,vec2(rawDepth,1.)));float depthAllowsSky=hasDepth?max(rawSky,hasDepthAnchor?anchoredSky:0.):1.;float match=matchAt(v);if(cleanup&&match>.5){vec2 texel=vec2(1.)/imageSize;float neighbors=(v.x>texel.x?matchAt(v-vec2(texel.x,0.)):0.)+(v.x<1.-texel.x?matchAt(v+vec2(texel.x,0.)):0.)+(v.y>texel.y?matchAt(v-vec2(0.,texel.y)):0.)+(v.y<1.-texel.y?matchAt(v+vec2(0.,texel.y)):0.);match*=step(1.5,neighbors);}float alpha=aboveHorizon*(tolerance<0.?depthAllowsSky:mix(overlay,1.,match));gl_FragColor=vec4(mix(b,vec3(1.,.02,.01),match),alpha);}",
       ].join(""),
     ),
   );
@@ -113,6 +118,7 @@
     depthAnchor: gl.getUniformLocation(program, "depthAnchor"),
     hasDepth: gl.getUniformLocation(program, "hasDepth"),
     hasDepthAnchor: gl.getUniformLocation(program, "hasDepthAnchor"),
+    cleanup: gl.getUniformLocation(program, "cleanup"),
   };
   const buffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -204,6 +210,7 @@
     gl.uniform2f(locations.depthAnchor, activeImage.depthAnchor?.scale ?? 0, activeImage.depthAnchor?.shift ?? 0);
     gl.uniform1i(locations.hasDepth, activeImage.hasDepth ? 1 : 0);
     gl.uniform1i(locations.hasDepthAnchor, activeImage.depthAnchor ? 1 : 0);
+    gl.uniform1i(locations.cleanup, cleanup.checked ? 1 : 0);
     gl.uniform3f(
       locations.skyOffset,
       Number($("x").value),
@@ -220,6 +227,7 @@
 
     const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
     const projected = new Uint8Array(canvas.width * canvas.height * 4);
+    const errors = [];
     const loss = () => {
       draw();
       gl.uniform1f(locations.tolerance, -1);
@@ -234,105 +242,127 @@
         projected,
       );
 
-      let total = 0;
-      let count = 0;
-      for (let y = 0; y < canvas.height; y += 16) {
-        for (let x = 0; x < canvas.width; x += 16) {
+      errors.length = 0;
+      for (let y = 8; y < canvas.height; y += 16) {
+        for (let x = 8; x < canvas.width; x += 16) {
           const sourceOffset = (y * canvas.width + x) * 4;
           const projectedOffset =
             ((canvas.height - 1 - y) * canvas.width + x) * 4;
           if (projected[projectedOffset + 3] < 128) continue;
-          for (let channel = 0; channel < 3; channel++) {
-            const difference =
-              (pixels[sourceOffset + channel] -
-                projected[projectedOffset + channel]) /
-              255;
-            total += difference * difference;
-            count++;
-          }
+          const red = (pixels[sourceOffset] - projected[projectedOffset]) / 255;
+          const green = (pixels[sourceOffset + 1] - projected[projectedOffset + 1]) / 255;
+          const blue = (pixels[sourceOffset + 2] - projected[projectedOffset + 2]) / 255;
+          errors.push(red * red + green * green + blue * blue);
         }
       }
+      if (errors.length < 64) return Infinity;
+
+      // Foreground pixels cannot be explained by the skybox.  Scoring the best
+      // matching portion makes the objective track the visible sky instead of
+      // steering the rotation toward a large foreground object.
+      errors.sort((a, b) => a - b);
+      const count = Math.max(64, Math.ceil(errors.length * 0.4));
+      let total = 0;
+      for (let index = 0; index < count; index++) total += errors[index];
       return total / count;
     };
-    const rotations = ["yaw", "pitch", "roll"];
+    const rotationLocked = $("rotation-lock").getAttribute("aria-pressed") === "true";
+    const positionLocked = $("position-lock").getAttribute("aria-pressed") === "true";
+    const optimizeKeys = [
+      ...(rotationLocked ? [] : ["yaw", "pitch", "roll"]),
+      ...(positionLocked ? [] : ["x", "y", "z"]),
+    ];
+    const steps = {
+      yaw: [8, 2, 0.5, 0.1],
+      pitch: [4, 1, 0.25, 0.05],
+      roll: [4, 1, 0.25, 0.05],
+      x: [0.01, 0.002, 0.0005, 0.0001],
+      y: [0.01, 0.002, 0.0005, 0.0001],
+      z: [0.01, 0.002, 0.0005, 0.0001],
+    };
+    const restore = (values) => {
+      for (const [key, value] of Object.entries(values)) $(key).value = value;
+    };
+    const snapshot = () =>
+      Object.fromEntries(optimizeKeys.map((key) => [key, Number($(key).value)]));
+    const isBetter = (candidate, current) =>
+      Number.isFinite(candidate) && candidate < current * (1 - 1e-5);
 
     button.disabled = true;
     status.textContent = "Optimizing selected frame…";
+    const initial = snapshot();
+    let best = initial;
+    let bestLoss = loss();
+    const initialLoss = bestLoss;
     console.debug("Skybox auto-find started", {
       frame: activeImage.name,
-      yaw: Number($("yaw").value),
-      pitch: Number($("pitch").value),
-      roll: Number($("roll").value),
+      ...initial,
+      loss: bestLoss,
     });
-    if ($("rotation-lock").getAttribute("aria-pressed") !== "true") {
-      let bestYaw = Number($("yaw").value);
-      let bestLoss = Infinity;
-      for (let yaw = -180; yaw <= 180; yaw += 5) {
-        $("yaw").value = yaw;
-        const yawLoss = loss();
-        if (yawLoss < bestLoss) {
-          bestYaw = yaw;
-          bestLoss = yawLoss;
-        }
+    try {
+      if (!Number.isFinite(bestLoss)) {
+        throw new Error("Selected frame has too few visible sky samples to optimize.");
       }
-      $("yaw").value = bestYaw;
-      console.debug("Skybox auto-find yaw seed", {
-        yaw: bestYaw,
-        loss: bestLoss,
-      });
-    }
 
-    for (let iteration = 0; iteration < 128; iteration++) {
-      const currentLoss = loss();
-      console.debug("Skybox auto-find iteration", iteration + 1, {
-        loss: currentLoss,
-      });
-      const optimizeKeys = [
-        ...($("rotation-lock").getAttribute("aria-pressed") === "true"
-          ? []
-          : rotations),
-        ...($("position-lock").getAttribute("aria-pressed") === "true"
-          ? []
-          : ["x", "y", "z"]),
-      ];
-      for (const key of optimizeKeys) {
-        const input = $(key);
-        const isOffset = ["x", "y", "z"].includes(key);
-        const value = Number(input.value);
-        const step = isOffset ? 0.001 : 0.25;
-        input.value = value + step;
-        const positive = loss();
-        input.value = value - step;
-        const negative = loss();
-        const gradient = (positive - negative) / (2 * step);
-        const update = Math.max(
-          isOffset ? -0.005 : -8,
-          Math.min(isOffset ? 0.005 : 8, gradient * (isOffset ? 0.05 : 12)),
-        );
-        input.value = value - update;
-        console.debug("Skybox auto-find axis", {
-          iteration: iteration + 1,
-          axis: key,
-          positive,
-          negative,
-          gradient,
-          update,
-          value: Number(input.value),
+      if (!rotationLocked) {
+        for (let yaw = -180; yaw < 180; yaw += 10) {
+          $("yaw").value = yaw;
+          const candidateLoss = loss();
+          if (isBetter(candidateLoss, bestLoss)) {
+            best = { ...best, yaw: Number($("yaw").value) };
+            bestLoss = candidateLoss;
+          }
+        }
+        restore(best);
+        console.debug("Skybox auto-find yaw seed", {
+          yaw: best.yaw,
+          loss: bestLoss,
         });
       }
-    }
 
-    console.debug("Skybox auto-find finished", {
-      yaw: Number($("yaw").value),
-      pitch: Number($("pitch").value),
-      roll: Number($("roll").value),
-      loss: loss(),
-    });
-    for (const key of controls) {
-      $(key).dispatchEvent(new Event("input", { bubbles: true }));
+      for (const key of optimizeKeys) {
+        for (const step of steps[key]) {
+          for (let pass = 0; pass < 6; pass++) {
+            const value = Number($(key).value);
+            let direction = 0;
+            let axisBestLoss = bestLoss;
+            for (const candidate of [value - step, value + step]) {
+              $(key).value = candidate;
+              const candidateLoss = loss();
+              if (isBetter(candidateLoss, axisBestLoss)) {
+                axisBestLoss = candidateLoss;
+                direction = candidate < value ? -1 : 1;
+              }
+            }
+            $(key).value = value;
+            if (!direction) break;
+
+            $(key).value = value + direction * step;
+            best = { ...best, [key]: Number($(key).value) };
+            bestLoss = axisBestLoss;
+          }
+        }
+      }
+      restore(best);
+      const improved = isBetter(bestLoss, initialLoss);
+      console.debug("Skybox auto-find finished", {
+        ...best,
+        loss: bestLoss,
+        improved,
+      });
+      status.textContent = improved
+        ? "Auto-find complete for " + activeImage.name
+        : "Current settings already match this frame best";
+    } catch (error) {
+      restore(initial);
+      status.textContent = (error instanceof Error ? error.message : String(error));
+      console.error("Skybox auto-find failed", error);
+    } finally {
+      for (const key of controls) {
+        $(key).dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      button.disabled = false;
     }
-    button.disabled = false;
-    status.textContent = "Auto-find complete for " + activeImage.name;
   };
   $("auto").addEventListener("click", optimize);
   const selectFrame = async () => {
@@ -386,6 +416,7 @@
         y: Number($("y").value),
         z: Number($("z").value),
         horizon: Number($("horizon").value),
+        cleanup: cleanup.checked,
       }),
     });
     if (!response.ok) {

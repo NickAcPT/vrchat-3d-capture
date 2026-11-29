@@ -1,8 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  decodeFrameMetadataStrip,
-  extractMetadataStripRaw,
   toColmapCameraDefinition,
   worldToCameraPose,
   type FrameMetadata,
@@ -32,8 +30,8 @@ const EVERY_OTHER_POINT_IN_HEIGHT_LAYER_ROTATION_DEGREES = [
 
 // Path settings live here so each capture set is reproducible from this script.
 const pathConfig = {
-  heightLevelCount: 4,
-  centerDistance: 3.65,
+  heightLevelCount: 2,
+  centerDistance: 1.65,
   pointsPerLevel: 4,
   totalPathTimeSeconds: 2.5,
   anchorPointCount: 0,
@@ -46,7 +44,11 @@ const pathConfig = {
 
 type PathModifier = (path: readonly CameraPathPoint[]) => readonly CameraPathPoint[];
 
-type UserCameraPose = readonly [number, number, number, number, number, number];
+export type UserCameraPose = readonly [number, number, number, number, number, number];
+
+function frameFilename(frameIndex: number): string {
+  return `frame_${String(frameIndex + 1).padStart(6, "0")}.png`;
+}
 
 const CALIBRATION_POSE: UserCameraPose = [0, 0, 0, 0, 0, 0];
 const CALIBRATION_ATTEMPTS = 5;
@@ -71,8 +73,8 @@ function findCameraDataHudTogglePaths(node: unknown): string[] {
   return matches.concat(children.flatMap(findCameraDataHudTogglePaths));
 }
 
-async function findCameraDataHudTogglePath(): Promise<string> {
-  const treeResponse = await fetch(`${API_BASE_URL}/osc/`);
+export async function findCameraDataHudTogglePath(): Promise<string> {
+  const treeResponse = await fetch(`${API_BASE_URL}/osc`);
   if (!treeResponse.ok) {
     throw new Error(`Getting OSC parameters failed (${treeResponse.status} ${treeResponse.statusText}): ${await treeResponse.text()}`);
   }
@@ -88,7 +90,26 @@ async function findCameraDataHudTogglePath(): Promise<string> {
   return path;
 }
 
-async function setCameraDataHud(path: string, enabled: boolean): Promise<void> {
+export async function getParameter<T>(path: string): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}/osc/${path.slice(1).split("/").map(encodeURIComponent).join("/")}`);
+  if (!response.ok) {
+    throw new Error(`Getting parameter at ${path} failed (${response.status} ${response.statusText}): ${await response.text()}`);
+  }
+  return await response.json() as T;
+}
+
+export async function setParameter<T>(path: string, value: T): Promise<void> {
+  const paramSetResponse = await fetch(`${API_BASE_URL}/osc/${path.slice(1).split("/").map(encodeURIComponent).join("/")}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(value),
+  });
+  if (!paramSetResponse.ok) {
+    throw new Error(`Setting parameter at ${path} to ${value} failed (${paramSetResponse.status} ${paramSetResponse.statusText}): ${await paramSetResponse.text()}`);
+  }
+}
+
+export async function setCameraDataHud(path: string, enabled: boolean): Promise<void> {
   const parameter = path.slice(1).split("/").map(encodeURIComponent).join("/");
   const toggleResponse = await fetch(`${API_BASE_URL}/osc/${parameter}`, {
     method: "POST",
@@ -114,7 +135,7 @@ function isUserCameraPose(value: unknown): value is UserCameraPose {
     && value.every((part) => typeof part === "number" && Number.isFinite(part));
 }
 
-async function getCurrentPose(): Promise<UserCameraPose> {
+export async function getCurrentPose(): Promise<UserCameraPose> {
   const response = await fetch(`${API_BASE_URL}/usercamera/pose`);
   if (!response.ok) {
     throw new Error(`Getting current pose failed (${response.status} ${response.statusText}): ${await response.text()}`);
@@ -127,7 +148,7 @@ async function getCurrentPose(): Promise<UserCameraPose> {
   return pose;
 }
 
-async function setCurrentPose(pose: UserCameraPose): Promise<void> {
+export async function setCurrentPose(pose: UserCameraPose): Promise<void> {
   const response = await fetch(`${API_BASE_URL}/usercamera/pose`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -234,7 +255,7 @@ function toUserCameraPose(point: CameraPathPoint): UserCameraPose {
   ];
 }
 
-async function capturePose(pose: UserCameraPose): Promise<Blob> {
+export async function capturePose(pose: UserCameraPose): Promise<Blob> {
   const response = await fetch(`${API_BASE_URL}/usercamera/capture`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -252,35 +273,30 @@ async function capturePose(pose: UserCameraPose): Promise<Blob> {
 }
 
 
-async function captureCalibration(
-hudTogglePath: string, calibrationPath: string, currentPose: UserCameraPose,
-): Promise<FrameMetadata> {
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= CALIBRATION_ATTEMPTS; attempt++) {
-    await setCameraDataHud(hudTogglePath, true);
-    await Bun.sleep(HUD_CAPTURE_DELAY_MILLISECONDS);
-    try {
-      await Bun.write(calibrationPath, await capturePose(currentPose));
-      const calibration = decodeFrameMetadataStrip(
-        extractMetadataStripRaw(calibrationPath),
-        calibrationPath,
-      );
-      validateCalibrationMetadata(calibration);
-      return calibration;
-    } catch (error) {
-      console.error(`Calibration attempt ${attempt} failed:`, error);
-      lastError = error;
-      console.warn(`Calibration attempt ${attempt}/${CALIBRATION_ATTEMPTS} did not contain valid intrinsics`);
-    }
-  }
-  throw new Error(`Calibration failed after ${CALIBRATION_ATTEMPTS} attempts: ${String(lastError)}`);
+export async function captureCalibration(): Promise<FrameMetadata['photoIntrinsics']> {
+  
+  const capture = await capturePose(await getCurrentPose());
+  const imageDimensions = await readPngDimensions(capture);
+  
+  const zoom = await getParameter<number>("/usercamera/Zoom");
+  
+  const fx = imageDimensions.width * zoom / 70;
+  const fy = fx;
+  
+  
+  return {
+    cx: imageDimensions.width / 2,
+    cy: imageDimensions.height / 2,
+    fx,
+    fy,
+  };
 }
 
-async function readPngDimensions(imagePath: string): Promise<{ width: number; height: number }> {
-  const bytes = new Uint8Array(await Bun.file(imagePath).arrayBuffer());
+async function readPngDimensions(data: Blob): Promise<{ width: number; height: number }> {
+  const bytes = new Uint8Array(await data.arrayBuffer());
   const signature = [137, 80, 78, 71, 13, 10, 26, 10];
   if (bytes.length < 24 || signature.some((value, index) => bytes[index] !== value)) {
-    throw new Error(`Calibration capture is not a PNG: ${imagePath}`);
+    throw new Error(`Calibration capture is not a PNG`);
   }
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -313,14 +329,13 @@ function unityEulerDegreesToQuaternion(rotation: CameraPathPoint["Rotation"]): Q
 async function writeColmapProject(
   outputDirectory: string,
   path: readonly CameraPathPoint[],
-  calibration: FrameMetadata,
-  imageDimensions: { width: number; height: number },
+  calibration: FrameMetadata['photoIntrinsics'],
 ): Promise<void> {
   const cameraDefinition = toColmapCameraDefinition(
-    imageDimensions.width,
-    imageDimensions.height,
+    calibration.cx * 2,
+    calibration.cy * 2,
     60,
-    calibration.photoIntrinsics,
+    calibration,
   );
   const center: Vec3 = {
     x: path.reduce((sum, point) => sum + point.Position.X, 0) / path.length,
@@ -343,7 +358,7 @@ async function writeColmapProject(
     };
     const cameraRotationWorld = unityEulerDegreesToQuaternion(point.Rotation);
     const { qcw, tcw } = worldToCameraPose(cameraPositionWorld, cameraRotationWorld);
-    const filename = `frame_${String(frameIndex + 1).padStart(6, "0")}.png`;
+    const filename = frameFilename(frameIndex);
     imagesLines.push([
       frameIndex + 1,
       qcw.w.toFixed(10),
@@ -362,7 +377,7 @@ async function writeColmapProject(
       requestedPose: toUserCameraPose(point),
       photoPos: cameraPositionWorld,
       photoRot: cameraRotationWorld,
-      photoIntrinsics: calibration.photoIntrinsics,
+      photoIntrinsics: calibration,
       centerOffset: center,
       colmapWorldToCamera: { qcw, tcw },
     });
@@ -393,49 +408,67 @@ async function writeColmapProject(
 async function main(): Promise<void> {
   // Read this before calibration moves the camera to the origin.
   const center = await getCurrentPose();
-  const hudTogglePath = await findCameraDataHudTogglePath();
   const outputDirectory = join(OUTPUT_ROOT, new Date().toISOString().replaceAll(":", "-"));
   await mkdir(outputDirectory, { recursive: true });
-
-  const calibrationPath = join(outputDirectory, "calibration.png");
-  const calibration = await captureCalibration(hudTogglePath, calibrationPath, center);
-  await Bun.write(join(outputDirectory, "calibration.json"), JSON.stringify(calibration, null, 2));
-  const imageDimensions = await readPngDimensions(calibrationPath);
-
-  await setCameraDataHud(hudTogglePath, false);
-  await Bun.sleep(HUD_CAPTURE_DELAY_MILLISECONDS * 2);
-
+  
+  const calibration = await captureCalibration();
+  
   const path = applyPathModifiers(
     multiplePath(pathConfig),
     (path) => centerPath(path, center),
     (path) => samplePath(path, SAMPLE_PATH_POINTS),
     (path) => rotateEveryOtherPointInHeightLayer(path, center),
-    stereoPoints,
+    cubeFaceRotations,
     (path) => rotateEveryOtherLayer(path, center),
   );
   await Bun.write(join(outputDirectory, "path.json"), JSON.stringify(path, null, 2));
+  await capturePathToColmap(outputDirectory, path, calibration, center);
+}
+
+// Decides, before each pose, whether to capture it, skip it, or stop capturing (keeping what was captured so far).
+export type BeforePoseHook = (pathIndex: number, point: CameraPathPoint) => Promise<"capture" | "skip" | "stop">;
+
+// Captures the selected poses of `path` as PNGs, then writes the COLMAP project.
+// The camera pose is restored to `restorePose` afterwards, even if capturing fails.
+export async function capturePathToColmap(
+  outputDirectory: string,
+  path: readonly CameraPathPoint[],
+  calibration: FrameMetadata['photoIntrinsics'],
+  restorePose: UserCameraPose,
+  beforePose?: BeforePoseHook,
+): Promise<void> {
   const imagesDirectory = join(outputDirectory, "images");
   await mkdir(imagesDirectory, { recursive: true });
+  const capturedPath: CameraPathPoint[] = [];
   const heightCount = new Set(path.map((point) => point.Position.Y)).size;
   console.log(
     `Camera_Data_HUD is off; capturing ${path.length} poses across ${heightCount} heights to ${outputDirectory}`,
   );
   await setCurrentPose(toUserCameraPose(path[0]!)); // Set the initial pose before the loop to get the camera in the right spot
   await Bun.sleep(HUD_CAPTURE_DELAY_MILLISECONDS * 2);
-  for (const [frameIndex, point] of path.entries()) {
-    const filename = `frame_${String(frameIndex + 1).padStart(6, "0")}.png`;
-    await Bun.write(join(imagesDirectory, filename), await capturePose(toUserCameraPose(point)));
-    console.log(`[frame ${frameIndex + 1}/${path.length}] ${filename}`);
+  try {
+    for (const [pathIndex, point] of path.entries()) {
+      const decision = beforePose === undefined ? "capture" : await beforePose(pathIndex, point);
+      if (decision === "stop") break;
+      if (decision === "skip") continue;
+      const filename = frameFilename(capturedPath.length);
+      await Bun.write(join(imagesDirectory, filename), await capturePose(toUserCameraPose(point)));
+      capturedPath.push(point);
+      console.log(`[frame ${pathIndex + 1}/${path.length}] ${filename}`);
+    }
+  } finally {
+    await setCurrentPose(restorePose);
   }
-  await setCurrentPose(center); // Restore camera pose
-  await writeColmapProject(outputDirectory, path, calibration, imageDimensions);
+  if (capturedPath.length === 0) {
+    console.log("No frames captured; skipping the COLMAP project");
+    return;
+  }
+  await writeColmapProject(outputDirectory, capturedPath, calibration);
 }
 
-await main();
-
 function multiplePath(pathConfig: Partial<PathGeneratorConfig>): readonly CameraPathPoint[] {
-  const distanceOffset = 0.75;
-  const distanceOffsetCount = 2; // 4 * -distanceOffset to 4 * +distanceOffset
+  const distanceOffset = 1.25;
+  const distanceOffsetCount = 1; // n * -distanceOffset to n * +distanceOffset
   const offsets = Array.from({ length: distanceOffsetCount * 2 + 1 }, (_, i) => (i - distanceOffsetCount) * distanceOffset);
   return offsets.flatMap((offset) => generateCameraPath({ ...pathConfig, centerDistance: pathConfig.centerDistance! + offset }));
 }
@@ -511,22 +544,24 @@ function rotateEveryOtherLayer(
 }
 
 
-function stereoPoints(path: readonly CameraPathPoint[]): readonly CameraPathPoint[] {
+export const CUBE_FACE_ROTATIONS: readonly CameraPathPoint["Rotation"][] = [
+  { X: 0, Y: 0, Z: 0 },
+  { X: 0, Y: 90, Z: 0 },
+  { X: 0, Y: 180, Z: 0 },
+  { X: 0, Y: 270, Z: 0 },
+  { X: -90, Y: 0, Z: 0 },
+  { X: 90, Y: 0, Z: 0 },
+];
+
+function cubeFaceRotations(path: readonly CameraPathPoint[]): readonly CameraPathPoint[] {
   if (!SAMPLE_360_POINTS) return path;
 
-  const cubeFaceRotations: readonly CameraPathPoint["Rotation"][] = [
-    { X: 0, Y: 0, Z: 0 },
-    { X: 0, Y: 90, Z: 0 },
-    { X: 0, Y: 180, Z: 0 },
-    { X: 0, Y: 270, Z: 0 },
-    { X: -90, Y: 0, Z: 0 },
-    { X: 90, Y: 0, Z: 0 },
-  ];
-
   return path.flatMap((point) => {
-    return cubeFaceRotations.map((Rotation) => ({
+    return CUBE_FACE_ROTATIONS.map((Rotation) => ({
       ...point,
       Rotation,
     }));
   });
 }
+
+if (import.meta.main) await main();

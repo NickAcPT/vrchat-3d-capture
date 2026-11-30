@@ -1,6 +1,6 @@
 import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 
 export type Vec3 = { x: number; y: number; z: number };
 export type Quat = { x: number; y: number; z: number; w: number };
@@ -34,8 +34,6 @@ type CliOptions = {
   greenscreenColor?: string;
   weirdColourFix: boolean;
   extractAllCameras: boolean;
-  // Decode the lidar capture layout (CameraDataHUD with _LidarMode on)
-  // instead of the HUD metadata strip.
   lidar: boolean;
 };
 
@@ -46,9 +44,6 @@ type FrameSet = {
   imagePaths: readonly string[];
 };
 
-// ===========================================================================
-// HUD mode (default) layout
-// ===========================================================================
 // Pixel and cell layout for the metadata strip (bottom of each frame).
 // Each cell is an NxN pixel block that encodes one bit/byte across rows.
 export const CELL_SIZE = 8; // pixels per cell side
@@ -129,11 +124,10 @@ function usage(): never {
       "Usage:",
       "  bun run extract-frames-to-colmap.ts <video-or-images-folder> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--extract-all-cameras] [--greenscreen ['#00ff00']] [--weird-colour-fix] [--lidar]",
       "",
-      "Modes:",
-      "  (default)  HUD capture: metadata strip + optional depth/normal panels.",
-      "  --lidar    Lidar capture (CameraDataHUD with Lidar Mode on): 2x2 layout of RGB +",
-      "             encoded depth samples; also writes the samples to points3D.txt.",
-      "             Not combinable with --extract-depth, --extract-normals or --debug-dir.",
+      "  --lidar  Lidar Mode capture (CameraDataHUD with Lidar Mode on). Writes the RGB quadrant to images/,",
+      "           depths/ (16-bit inverse depth PNG, LichtFeld format), depth_m/ (float32 metres .npy)",
+      "           and normals/ (8-bit OpenCV camera space), decoded through the frame's colour codebook so world",
+      "           post-processing (tonemapping, grading) is undone. Not combinable with --extract-depth/--extract-normals.",
       "",
       "Requirements:",
       "  - ffmpeg in PATH",
@@ -288,12 +282,9 @@ export function runOrThrow(command: string, args: string[], captureStdout = true
     console.log(`[exec] ${printableCmd}`);
   }
 
-  const toBytes = (output: string | Uint8Array | null | undefined): Uint8Array =>
-    typeof output === "string" ? Buffer.from(output) : new Uint8Array(output ?? new Uint8Array());
-
-  let stdout: Uint8Array;
-  let stderr: Uint8Array;
-  let status: number | null;
+  let stdout: Uint8Array = new Uint8Array();
+  let stderr: Uint8Array = new Uint8Array();
+  let status: number | null = null;
   let spawnError: unknown;
 
   if (typeof Bun !== "undefined") {
@@ -301,8 +292,18 @@ export function runOrThrow(command: string, args: string[], captureStdout = true
       stdout: "pipe",
       stderr: "pipe",
     });
-    stdout = toBytes(proc.stdout);
-    stderr = toBytes(proc.stderr);
+    const bunStdout = proc.stdout;
+    const bunStderr = proc.stderr;
+    if (typeof bunStdout === "string") {
+      stdout = Buffer.from(bunStdout);
+    } else {
+      stdout = new Uint8Array(bunStdout);
+    }
+    if (typeof bunStderr === "string") {
+      stderr = Buffer.from(bunStderr);
+    } else {
+      stderr = new Uint8Array(bunStderr);
+    }
     status = proc.exitCode;
   } else {
     const result = spawnSync(command, args, {
@@ -310,8 +311,18 @@ export function runOrThrow(command: string, args: string[], captureStdout = true
       encoding: null,
       maxBuffer: 64 * 1024 * 1024,
     });
-    stdout = toBytes(result.stdout);
-    stderr = toBytes(result.stderr);
+    const nodeStdout = result.stdout;
+    const nodeStderr = result.stderr;
+    if (typeof nodeStdout === "string") {
+      stdout = Buffer.from(nodeStdout);
+    } else {
+      stdout = nodeStdout ?? new Uint8Array();
+    }
+    if (typeof nodeStderr === "string") {
+      stderr = Buffer.from(nodeStderr);
+    } else {
+      stderr = nodeStderr ?? new Uint8Array();
+    }
     status = result.status;
     spawnError = result.error;
   }
@@ -358,7 +369,7 @@ function getInputKind(inputPath: string): "video" | "image-folder" {
   throw new Error(`Input must be a video file or image folder: ${inputPath}`);
 }
 
-export function getMediaDimensions(mediaPath: string): { width: number; height: number } {
+function getMediaDimensions(mediaPath: string): { width: number; height: number } {
   const out = runText("ffprobe", [
     "-v",
     "error",
@@ -382,35 +393,6 @@ export function getMediaDimensions(mediaPath: string): { width: number; height: 
   return { width, height };
 }
 
-// ---------------------------------------------------------------------------
-// ffmpeg / frame-file helpers (shared by both modes)
-// ---------------------------------------------------------------------------
-const FFMPEG_QUIET_ARGS = ["-hide_banner", "-loglevel", "error"] as const;
-// Extracted video frames are always named like this inside their directory.
-const FRAME_SEQUENCE_PATTERN = "frame_%06d.png";
-
-function frameRateArgs(): string[] {
-  return GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
-}
-
-function removeMatchingFiles(dir: string, matches: (name: string) => boolean): void {
-  for (const name of readdirSync(dir)) {
-    if (matches(name)) {
-      rmSync(join(dir, name));
-    }
-  }
-}
-
-const endsWithIgnoreCase = (suffix: string) => (name: string) => name.toLowerCase().endsWith(suffix);
-
-function cleanImageFiles(dir: string): void {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isFile() && SUPPORTED_IMAGE_EXTENSIONS[extname(entry.name).toLowerCase()]) {
-      rmSync(join(dir, entry.name));
-    }
-  }
-}
-
 function extractFrames(
   videoPath: string,
   framesDir: string,
@@ -420,7 +402,11 @@ function extractFrames(
   mkdirSync(framesDir, { recursive: true });
 
   if (cleanFrames) {
-    removeMatchingFiles(framesDir, endsWithIgnoreCase(".png"));
+    for (const name of readdirSync(framesDir)) {
+      if (name.toLowerCase().endsWith(".png")) {
+        rmSync(join(framesDir, name));
+      }
+    }
   }
 
   const filters = [
@@ -435,7 +421,9 @@ function extractFrames(
   runOrThrow(
     "ffmpeg",
     [
-      ...FFMPEG_QUIET_ARGS,
+      "-hide_banner",
+      "-loglevel",
+      "error",
       "-y",
       "-i",
       videoPath,
@@ -443,75 +431,29 @@ function extractFrames(
       ...pixelFormatArgs,
       "-fps_mode",
       "passthrough",
-      join(framesDir, FRAME_SEQUENCE_PATTERN),
+      join(framesDir, "frame_%06d.png"),
     ],
     false
   );
 }
 
-// Extracts a video into `framesDir` and lists the extracted frames.
-function extractVideoFrames(opts: CliOptions, framesDir: string): string[] {
-  extractFrames(opts.inputPath, framesDir, opts.cleanFrames, opts.weirdColourFix);
-  const framePaths = listFramePaths(framesDir);
-  if (framePaths.length === 0) {
-    throw new Error("No frames were found.");
-  }
-  return framePaths;
-}
-
 function runSingleImageFfmpeg(inputPath: string, outputPath: string, processingArgs: readonly string[]): void {
   runOrThrow(
     "ffmpeg",
-    [...FFMPEG_QUIET_ARGS, "-y", "-i", inputPath, ...processingArgs, "-frames:v", "1", outputPath],
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      "-i",
+      inputPath,
+      ...processingArgs,
+      "-frames:v",
+      "1",
+      outputPath,
+    ],
     false
   );
-}
-
-// Runs the same ffmpeg processing over the extracted frame_%06d.png sequence
-// in `sequenceDir`, once per output pattern.
-function runFrameSequenceFfmpeg(
-  sequenceDir: string,
-  processingArgs: readonly string[],
-  outputPatterns: readonly string[]
-): void {
-  for (const outputPattern of outputPatterns) {
-    runOrThrow(
-      "ffmpeg",
-      [
-        ...FFMPEG_QUIET_ARGS,
-        "-y",
-        ...frameRateArgs(),
-        "-start_number",
-        "1",
-        "-i",
-        join(sequenceDir, FRAME_SEQUENCE_PATTERN),
-        "-fps_mode",
-        "passthrough",
-        ...processingArgs,
-        outputPattern,
-      ],
-      false
-    );
-  }
-}
-
-// Image folders: runs ffmpeg once per image, writing the first of
-// `outputPaths(image)` and copying it to the rest.
-function runPerImageFfmpeg(
-  inputPaths: readonly string[],
-  processingArgs: readonly string[],
-  outputPaths: (inputPath: string) => readonly string[]
-): void {
-  for (const inputPath of inputPaths) {
-    const [renderedPath, ...copyPaths] = outputPaths(inputPath);
-    if (!renderedPath) {
-      continue;
-    }
-    runSingleImageFfmpeg(inputPath, renderedPath, processingArgs);
-    for (const copyPath of copyPaths) {
-      copyFileSync(renderedPath, copyPath);
-    }
-  }
 }
 
 function getMapPackedDimensionsExpressions(): { width: string; height: string } {
@@ -559,26 +501,26 @@ function getMapReconstructionFilterGraph(
   ].join(";");
 }
 
-function greenscreenKeyFilters(greenscreenColor: string): string[] {
-  return [
-    "format=rgba",
-    `colorkey=color=0x${greenscreenColor.slice(1)}:similarity=0.01:blend=0`,
-    "alphaextract",
-  ];
-}
 
-// HUD mode mask: greenscreen key (or all white), with the metadata strip and
-// any extracted map panels blacked out.
-function buildMaskFilter(excludedMapPanelCount: number, greenscreenColor?: string): string {
+function buildMaskFilter(excludedMapPanelCount: number, greenscreenColor?: string, maskStrip = true): string {
   if (!Number.isInteger(excludedMapPanelCount) || excludedMapPanelCount < 0) {
     throw new Error(`Excluded map panel count must be a non-negative integer, got ${excludedMapPanelCount}`);
   }
 
   const filters = greenscreenColor
-    ? greenscreenKeyFilters(greenscreenColor)
-    : ["format=rgba", "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill"];
+    ? [
+        "format=rgba",
+        `colorkey=color=0x${greenscreenColor.slice(1)}:similarity=0.01:blend=0`,
+        "alphaextract",
+      ]
+    : [
+        "format=rgba",
+        "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill",
+      ];
 
-  filters.push(`drawbox=x=0:y=ih-${STRIP_HEIGHT}:w=${STRIP_WIDTH}:h=${STRIP_HEIGHT}:color=black:t=fill`);
+  if (maskStrip) {
+    filters.push(`drawbox=x=0:y=ih-${STRIP_HEIGHT}:w=${STRIP_WIDTH}:h=${STRIP_HEIGHT}:color=black:t=fill`);
+  }
 
   if (excludedMapPanelCount > 0) {
     const dims = getMapPackedDimensionsExpressions();
@@ -590,42 +532,104 @@ function buildMaskFilter(excludedMapPanelCount: number, greenscreenColor?: strin
   return filters.join(",");
 }
 
-// Writes one mask per COLMAP image, both next to the image (`<name>.mask.png`)
-// and into `masksDir`. `imagesDir` holds the images; for video input it holds
-// them as the frame_%06d.png sequence.
-function exportMasks(
-  kind: "video" | "image-folder",
-  imagesDir: string,
-  imagePaths: readonly string[],
+function exportFrameMasks(
+  frameSet: FrameSet,
   masksDir: string,
   cleanExisting: boolean,
-  maskFilter: string
+  excludedMapPanelCount: number,
+  greenscreenColor?: string,
+  maskStrip = true
 ): void {
   mkdirSync(masksDir, { recursive: true });
 
-  if (cleanExisting) {
-    removeMatchingFiles(imagesDir, endsWithIgnoreCase(".mask.png"));
-    removeMatchingFiles(masksDir, endsWithIgnoreCase(kind === "image-folder" ? ".mask.png" : ".png"));
-  }
+  if (frameSet.kind === "image-folder") {
+    if (cleanExisting) {
+      for (const name of readdirSync(frameSet.framesDir)) {
+        if (name.toLowerCase().endsWith(".mask.png")) {
+          rmSync(join(frameSet.framesDir, name));
+        }
+      }
+      for (const name of readdirSync(masksDir)) {
+        if (name.toLowerCase().endsWith(".mask.png")) {
+          rmSync(join(masksDir, name));
+        }
+      }
+    }
 
-  if (kind === "image-folder") {
-    runPerImageFfmpeg(imagePaths, ["-vf", maskFilter], (imagePath) => {
+    const maskFilter = buildMaskFilter(excludedMapPanelCount, greenscreenColor, maskStrip);
+    for (const imagePath of frameSet.imagePaths) {
       const maskName = `${basename(imagePath)}.mask.png`;
-      return [join(imagesDir, maskName), join(masksDir, maskName)];
-    });
+      const imageMaskPath = join(frameSet.framesDir, maskName);
+      runSingleImageFfmpeg(imagePath, imageMaskPath, ["-vf", maskFilter]);
+      copyFileSync(imageMaskPath, join(masksDir, maskName));
+    }
     return;
   }
 
-  runFrameSequenceFfmpeg(imagesDir, ["-vf", maskFilter], [
-    join(imagesDir, "frame_%06d.mask.png"),
-    join(masksDir, "frame_%06d.png"),
-  ]);
+  if (cleanExisting) {
+    for (const name of readdirSync(frameSet.framesDir)) {
+      if (name.toLowerCase().endsWith(".mask.png")) {
+        rmSync(join(frameSet.framesDir, name));
+      }
+    }
+    for (const name of readdirSync(masksDir)) {
+      if (name.toLowerCase().endsWith(".png")) {
+        rmSync(join(masksDir, name));
+      }
+    }
+  }
+
+  {
+    const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+    const maskFilter = buildMaskFilter(excludedMapPanelCount, greenscreenColor, maskStrip);
+    runOrThrow(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        ...frArgs,
+        "-start_number",
+        "1",
+        "-i",
+        join(frameSet.framesDir, "frame_%06d.png"),
+        "-fps_mode",
+        "passthrough",
+        "-vf",
+        maskFilter,
+        join(frameSet.framesDir, "frame_%06d.mask.png"),
+      ],
+      false
+    );
+  }
+
+  {
+    const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+    const maskFilter = buildMaskFilter(excludedMapPanelCount, greenscreenColor, maskStrip);
+    runOrThrow(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        ...frArgs,
+        "-start_number",
+        "1",
+        "-i",
+        join(frameSet.framesDir, "frame_%06d.png"),
+        "-fps_mode",
+        "passthrough",
+        "-vf",
+        maskFilter,
+        join(masksDir, "frame_%06d.png"),
+      ],
+      false
+    );
+  }
 }
 
-// Reconstructs one packed depth/normal panel per frame into `outputDir`
-// (`<name>.<mapName>.png` for image folders, `<mapName>_%06d.png` for video).
-// With `alsoBesideFrames`, video frames also get `frame_%06d.<mapName>.png`
-// next to them.
 function exportPackedPanelMaps(
   frameSet: FrameSet,
   outputDir: string,
@@ -633,44 +637,98 @@ function exportPackedPanelMaps(
   finalWidth: number,
   finalHeight: number,
   panelOffsetFromRight: number,
-  mapName: string,
-  scaleFlags: "bilinear" | "neighbor",
-  alsoBesideFrames: boolean
+  frameSuffix: string,
+  outputPrefix: string,
+  scaleFlags: "bilinear" | "neighbor"
 ): void {
   mkdirSync(outputDir, { recursive: true });
-  const processingArgs = [
-    "-filter_complex",
-    getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, mapName, scaleFlags),
-    "-map",
-    "[out]",
-  ];
 
   if (frameSet.kind === "image-folder") {
     if (cleanExisting) {
-      removeMatchingFiles(outputDir, endsWithIgnoreCase(`.${mapName}.png`));
+      for (const name of readdirSync(outputDir)) {
+        if (name.toLowerCase().endsWith(`.${frameSuffix}.png`)) {
+          rmSync(join(outputDir, name));
+        }
+      }
     }
-    runPerImageFfmpeg(frameSet.framePaths, processingArgs, (framePath) => [
-      join(outputDir, `${basename(framePath)}.${mapName}.png`),
-    ]);
+
+    const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, outputPrefix, scaleFlags);
+    for (const framePath of frameSet.framePaths) {
+      runSingleImageFfmpeg(
+        framePath,
+        join(outputDir, `${basename(framePath)}.${frameSuffix}.png`),
+        ["-filter_complex", reconstructionFilter, "-map", "[out]"]
+      );
+    }
     return;
   }
 
   if (cleanExisting) {
-    if (alsoBesideFrames) {
-      removeMatchingFiles(frameSet.framesDir, endsWithIgnoreCase(`.${mapName}.png`));
+    for (const name of readdirSync(frameSet.framesDir)) {
+      if (name.toLowerCase().endsWith(`.${frameSuffix}.png`)) {
+        rmSync(join(frameSet.framesDir, name));
+      }
     }
-    removeMatchingFiles(outputDir, (name) => name.startsWith(`${mapName}_`) && name.toLowerCase().endsWith(".png"));
+
+    for (const name of readdirSync(outputDir)) {
+      if (name.startsWith(`${outputPrefix}_`) && name.toLowerCase().endsWith(".png")) {
+        rmSync(join(outputDir, name));
+      }
+    }
   }
 
-  runFrameSequenceFfmpeg(frameSet.framesDir, processingArgs, [
-    ...(alsoBesideFrames ? [join(frameSet.framesDir, `frame_%06d.${mapName}.png`)] : []),
-    join(outputDir, `${mapName}_%06d.png`),
-  ]);
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+  const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, outputPrefix, scaleFlags);
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(frameSet.framesDir, "frame_%06d.png"),
+      "-fps_mode",
+      "passthrough",
+      "-filter_complex",
+      reconstructionFilter,
+      "-map",
+      "[out]",
+      join(frameSet.framesDir, `frame_%06d.${frameSuffix}.png`),
+    ],
+    false
+  );
+
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(frameSet.framesDir, "frame_%06d.png"),
+      "-fps_mode",
+      "passthrough",
+      "-filter_complex",
+      reconstructionFilter,
+      "-map",
+      "[out]",
+      join(outputDir, `${outputPrefix}_%06d.png`),
+    ],
+    false
+  );
 }
 
 function listFramePaths(framesDir: string): string[] {
   return readdirSync(framesDir)
-    .filter((name) => name.startsWith("frame_") && /\.png$/i.test(name) && !/\.(mask|depth|normal)\.png$/i.test(name))
+    .filter((name) => name.startsWith("frame_") && name.toLowerCase().endsWith(".png") && !name.toLowerCase().endsWith(".mask.png") && !name.toLowerCase().endsWith(".depth.png") && !name.toLowerCase().endsWith(".normal.png"))
     .sort((a, b) => a.localeCompare(b))
     .map((name) => join(framesDir, name));
 }
@@ -692,7 +750,11 @@ function exportFolderFrames(sourceFramePaths: readonly string[], framesDir: stri
   mkdirSync(framesDir, { recursive: true });
 
   if (cleanExisting) {
-    cleanImageFiles(framesDir);
+    for (const entry of readdirSync(framesDir, { withFileTypes: true })) {
+      if (entry.isFile() && SUPPORTED_IMAGE_EXTENSIONS[extname(entry.name).toLowerCase()]) {
+        rmSync(join(framesDir, entry.name));
+      }
+    }
   }
 
   return sourceFramePaths.map((sourceFramePath) => {
@@ -910,15 +972,15 @@ export function decodeFrameMetadataStrip(raw: Buffer, sourceName: string): Frame
   return decodeFrameMetadataStripDebug(raw, sourceName).metadata;
 }
 
-const STRIP_CROP_FILTER = `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`;
-
 export function extractMetadataStripRaw(imagePath: string): Buffer {
   return runOrThrow("ffmpeg", [
-    ...FFMPEG_QUIET_ARGS,
+    "-hide_banner",
+    "-loglevel",
+    "error",
     "-i",
     imagePath,
     "-vf",
-    `${STRIP_CROP_FILTER},format=rgba`,
+    `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT},format=rgba`,
     "-frames:v",
     "1",
     "-f",
@@ -928,7 +990,17 @@ export function extractMetadataStripRaw(imagePath: string): Buffer {
 }
 
 export function exportMetadataStripImage(imagePath: string, outputPath: string): void {
-  runOrThrow("ffmpeg", [...FFMPEG_QUIET_ARGS, "-y", "-i", imagePath, "-vf", STRIP_CROP_FILTER, outputPath], false);
+  runOrThrow("ffmpeg", [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-y",
+    "-i",
+    imagePath,
+    "-vf",
+    `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`,
+    outputPath,
+  ], false);
 }
 
 function decodeAllFrameMetadata(frameSet: FrameSet): FrameMetadata[] {
@@ -938,17 +1010,20 @@ function decodeAllFrameMetadata(frameSet: FrameSet): FrameMetadata[] {
     );
   }
 
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
   const raw = runOrThrow(
     "ffmpeg",
     [
-      ...FFMPEG_QUIET_ARGS,
-      ...frameRateArgs(),
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      ...frArgs,
       "-start_number",
       "1",
       "-i",
-      join(frameSet.framesDir, FRAME_SEQUENCE_PATTERN),
+      join(frameSet.framesDir, "frame_%06d.png"),
       "-vf",
-      `${STRIP_CROP_FILTER},format=rgba`,
+      `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT},format=rgba`,
       "-f",
       "rawvideo",
       "pipe:1",
@@ -981,639 +1056,117 @@ function decodeAllFrameMetadata(frameSet: FrameSet): FrameMetadata[] {
 function exportDebugStrips(frameSet: FrameSet, debugDir: string, cleanExisting: boolean): void {
   const stripDir = join(debugDir, "strips");
   mkdirSync(stripDir, { recursive: true });
-  const processingArgs = ["-vf", STRIP_CROP_FILTER];
+
+  if (cleanExisting) {
+    for (const name of readdirSync(stripDir)) {
+      if (
+        frameSet.kind === "image-folder"
+          ? name.toLowerCase().endsWith(".strip.png")
+          : name.toLowerCase().endsWith(".png")
+      ) {
+        rmSync(join(stripDir, name));
+      }
+    }
+  }
 
   if (frameSet.kind === "image-folder") {
-    if (cleanExisting) {
-      removeMatchingFiles(stripDir, endsWithIgnoreCase(".strip.png"));
+    for (const framePath of frameSet.framePaths) {
+      runSingleImageFfmpeg(
+        framePath,
+        join(stripDir, `${basename(framePath)}.strip.png`),
+        ["-vf", `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`]
+      );
     }
-    runPerImageFfmpeg(frameSet.framePaths, processingArgs, (framePath) => [
-      join(stripDir, `${basename(framePath)}.strip.png`),
-    ]);
     return;
   }
 
-  if (cleanExisting) {
-    removeMatchingFiles(stripDir, endsWithIgnoreCase(".png"));
-  }
-  runFrameSequenceFfmpeg(frameSet.framesDir, processingArgs, [join(stripDir, "strip_%06d.png")]);
-}
-
-// ===========================================================================
-// Lidar mode (--lidar)
-// ===========================================================================
-// Frame layout written by NickAc/CameraDataHUD (CameraShader.shader) with
-// _LidarMode on; keep in sync.
-// The frame is split 2x2: top-left is the RGB view (full FOV, half resolution),
-// the other three quadrants each carry the same bitstream. Every bit is a
-// horizontal Manchester pair of cells, (bright, dark) = 1, so decoding only
-// compares neighbouring cells and survives any monotonic colour grading.
-export const QUADRANT_CELLS_X = 240;
-export const QUADRANT_CELLS_Y = 136;
-export const DATA_MARGIN_CELLS = 8;
-export const TILE_CELLS = 8; // 8x8 cells = 8 rows x 4 Manchester pairs
-export const TILE_BITS = 32;
-export const DATA_TILES_X = 28;
-export const DATA_TILES_Y = 15; // row 0: header, rows 1..14: point records
-export const POINT_GRID_X = DATA_TILES_X;
-export const POINT_GRID_Y = DATA_TILES_Y - 1;
-export const POINTS_PER_FRAME = POINT_GRID_X * POINT_GRID_Y;
-export const HEADER_WORD_COUNT = 15;
-export const HEADER_MAGIC = 0x56504301; // "VPC", version 1
-export const DEPTH_MIN_METERS = 0.01;
-export const DEPTH_MAX_METERS = 100000;
-export const DEPTH_CODE_MAX = 0xffffff;
-const DATA_QUADRANT_COUNT = 3;
-const RGB_QUADRANT_CROP_FILTER = "crop=trunc(iw/2):trunc(ih/2):0:0";
-
-export type LidarFrameMetadata = FrameMetadata & {
-  // photoIntrinsics are in pixels of the extracted RGB (top-left quadrant) image.
-  // Upright (un-flipped) projection terms of the render camera.
-  projection: { p00: number; p11: number; p02: number; p12: number };
-  renderWidth: number;
-  renderHeight: number;
-  scanSeed: number;
-};
-
-export type DecodedCapturePoint = {
-  index: number;
-  // Sample position in normalized image coordinates (origin top-left, 0..1).
-  imageU: number;
-  imageV: number;
-  depth: number;
-  positionWorld: Vec3;
-  color: [number, number, number];
-};
-
-export type CaptureDecodeStats = {
-  headerSource: string;
-  inverted: boolean;
-  pointsWithDepth: number;
-  pointsEmpty: number;
-  pointsRejected: number;
-};
-
-export type CaptureFrameDecode =
-  | { ok: true; metadata: LidarFrameMetadata; points: DecodedCapturePoint[]; stats: CaptureDecodeStats }
-  | { ok: false; reason: string };
-
-export type RgbFrame = { data: Buffer; width: number; height: number };
-
-type LidarFrameSet = {
-  kind: "video" | "image-folder";
-  // Full 2x2 capture frames (RGB + data quadrants).
-  captureFramesDir: string;
-  captureFramePaths: readonly string[];
-  // Cropped RGB quadrant images written for COLMAP.
-  imagesDir: string;
-  imagePaths: readonly string[];
-};
-
-// Writes the top-left RGB quadrant of every capture frame as a lossless PNG.
-function exportRgbQuadrantImages(
-  kind: LidarFrameSet["kind"],
-  captureFramesDir: string,
-  captureFramePaths: readonly string[],
-  imagesDir: string,
-  cleanExisting: boolean
-): string[] {
-  mkdirSync(imagesDir, { recursive: true });
-  if (cleanExisting) {
-    cleanImageFiles(imagesDir);
-  }
-  const processingArgs = ["-vf", RGB_QUADRANT_CROP_FILTER];
-
-  if (kind === "video") {
-    runFrameSequenceFfmpeg(captureFramesDir, processingArgs, [join(imagesDir, FRAME_SEQUENCE_PATTERN)]);
-    return captureFramePaths.map((framePath) => join(imagesDir, basename(framePath)));
-  }
-
-  const seenNames = new Set<string>();
-  return captureFramePaths.map((framePath) => {
-    const imageName = `${parse(framePath).name}.png`;
-    if (seenNames.has(imageName.toLowerCase())) {
-      throw new Error(`Two input images map to the same output image name: ${imageName}`);
-    }
-    seenNames.add(imageName.toLowerCase());
-    const imagePath = join(imagesDir, imageName);
-    runSingleImageFfmpeg(framePath, imagePath, processingArgs);
-    return imagePath;
-  });
-}
-// lowbias32; mirrors Hash() in the shader.
-function hash32(value: number): number {
-  let x = value >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  x = Math.imul(x, 0x7feb352d) >>> 0;
-  x = (x ^ (x >>> 15)) >>> 0;
-  x = Math.imul(x, 0x846ca68b) >>> 0;
-  return (x ^ (x >>> 16)) >>> 0;
-}
-
-function crc32Words(words: readonly number[]): number {
-  let crc = 0xffffffff;
-  for (const word of words) {
-    for (let shift = 24; shift >= 0; shift -= 8) {
-      crc = (crc ^ ((word >>> shift) & 0xff)) >>> 0;
-      for (let bit = 0; bit < 8; bit++) {
-        crc = ((crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)) >>> 0;
-      }
-    }
-  }
-  return (~crc) >>> 0;
-}
-
-function pointRecordCrc8(pointIndex: number, depthCode: number): number {
-  let crc = 0xff;
-  for (const value of [pointIndex >>> 8, pointIndex, depthCode >>> 16, depthCode >>> 8, depthCode]) {
-    crc ^= value & 0xff;
-    for (let bit = 0; bit < 8; bit++) {
-      crc = (crc & 0x80 ? (crc << 1) ^ 0x1d : crc << 1) & 0xff;
-    }
-  }
-  return crc;
-}
-
-function floatFromBits(bits: number): number {
-  const buf = Buffer.allocUnsafe(4);
-  buf.writeUInt32BE(bits >>> 0, 0);
-  return buf.readFloatBE(0);
-}
-
-function depthFromCode(code: number): number {
-  const t = (code - 1) / (DEPTH_CODE_MAX - 1);
-  return DEPTH_MIN_METERS * (DEPTH_MAX_METERS / DEPTH_MIN_METERS) ** t;
-}
-
-// Top-origin texel the shader sampled for point `pointIndex`.
-export function getPointSampleTexel(
-  pointIndex: number,
-  scanSeed: number,
-  renderWidth: number,
-  renderHeight: number
-): { x: number; y: number } {
-  const gridX = pointIndex % POINT_GRID_X;
-  const gridY = Math.floor(pointIndex / POINT_GRID_X);
-  const hashX = hash32((scanSeed ^ Math.imul(pointIndex, 0x9e3779b9)) >>> 0);
-  const hashY = hash32((hashX ^ 0x68e31da4) >>> 0);
-  return {
-    x: Math.floor((gridX * renderWidth + (hashX % renderWidth)) / POINT_GRID_X),
-    y: Math.floor((gridY * renderHeight + (hashY % renderHeight)) / POINT_GRID_Y),
-  };
-}
-
-type QuadrantRect = { x0: number; y0: number; width: number; height: number };
-
-function getQuadrantRects(width: number, height: number): { rgb: QuadrantRect; data: QuadrantRect[] } {
-  const halfWidth = Math.floor(width / 2);
-  const halfHeight = Math.floor(height / 2);
-  return {
-    rgb: { x0: 0, y0: 0, width: halfWidth, height: halfHeight },
-    data: [
-      { x0: halfWidth, y0: 0, width: width - halfWidth, height: halfHeight },
-      { x0: 0, y0: halfHeight, width: halfWidth, height: height - halfHeight },
-      { x0: halfWidth, y0: halfHeight, width: width - halfWidth, height: height - halfHeight },
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(frameSet.framesDir, "frame_%06d.png"),
+      "-fps_mode",
+      "passthrough",
+      "-vf",
+      `crop=${STRIP_WIDTH}:${STRIP_HEIGHT}:0:ih-${STRIP_HEIGHT}`,
+      join(stripDir, "strip_%06d.png"),
     ],
-  };
-}
-
-// Pixel index range whose centres lie in the central half of a cell.
-function cellPixelRange(origin: number, cellSize: number, cellIndex: number): [number, number] {
-  const start = Math.ceil(origin + (cellIndex + 0.25) * cellSize - 0.5);
-  const end = Math.ceil(origin + (cellIndex + 0.75) * cellSize - 0.5);
-  if (end > start) {
-    return [start, end];
-  }
-  const centre = Math.floor(origin + (cellIndex + 0.5) * cellSize);
-  return [centre, centre + 1];
-}
-
-// Equal-weight R+G+B: monotonic in every channel, so hue-shifting grades
-// cannot reorder a bright cell below its dark partner.
-function cellBrightness(frame: RgbFrame, rect: QuadrantRect, cellX: number, cellY: number, flipY: boolean): number {
-  const [xStart, xEnd] = cellPixelRange(rect.x0, rect.width / QUADRANT_CELLS_X, cellX);
-  const [yStart, yEnd] = cellPixelRange(rect.y0, rect.height / QUADRANT_CELLS_Y, cellY);
-  let sum = 0;
-  for (let y = yStart; y < yEnd; y++) {
-    const row = flipY ? frame.height - 1 - y : y;
-    let index = (row * frame.width + xStart) * 3;
-    for (let x = xStart; x < xEnd; x++, index += 3) {
-      sum += (frame.data[index] ?? 0) + (frame.data[index + 1] ?? 0) + (frame.data[index + 2] ?? 0);
-    }
-  }
-  return sum / ((xEnd - xStart) * (yEnd - yStart));
-}
-
-// Soft Manchester values per data quadrant, indexed [tile * 32 + bit]. Each
-// tile is normalised by its own mean contrast so a dimmed or low-contrast
-// region (vignette, grading) votes with the same weight as a clean one.
-// `rawContrast`, when given, receives per quadrant and tile the mean absolute
-// pair difference before that normalisation (fraction of full-scale RGB sum).
-function readSoftBits(frame: RgbFrame, flipY: boolean, rawContrast?: Float64Array[]): Float64Array[] {
-  const tileCount = DATA_TILES_X * DATA_TILES_Y;
-  return getQuadrantRects(frame.width, frame.height).data.map((rect, quadrant) => {
-    const soft = new Float64Array(tileCount * TILE_BITS);
-    const contrastOut = rawContrast ? (rawContrast[quadrant] = new Float64Array(tileCount)) : undefined;
-    for (let tileY = 0; tileY < DATA_TILES_Y; tileY++) {
-      for (let tileX = 0; tileX < DATA_TILES_X; tileX++) {
-        const base = (tileY * DATA_TILES_X + tileX) * TILE_BITS;
-        let contrast = 0;
-        for (let bit = 0; bit < TILE_BITS; bit++) {
-          const cellX = DATA_MARGIN_CELLS + tileX * TILE_CELLS + (bit % 4) * 2;
-          const cellY = DATA_MARGIN_CELLS + tileY * TILE_CELLS + Math.floor(bit / 4);
-          const value =
-            cellBrightness(frame, rect, cellX, cellY, flipY) - cellBrightness(frame, rect, cellX + 1, cellY, flipY);
-          soft[base + bit] = value;
-          contrast += Math.abs(value);
-        }
-        contrast /= TILE_BITS;
-        if (contrastOut) {
-          contrastOut[tileY * DATA_TILES_X + tileX] = contrast / (3 * 255);
-        }
-        for (let bit = 0; bit < TILE_BITS; bit++) {
-          soft[base + bit] = contrast > 0 ? (soft[base + bit] ?? 0) / contrast : 0;
-        }
-      }
-    }
-    return soft;
-  });
-}
-
-type WordSource = "combined" | "majority" | "quadrant0" | "quadrant1" | "quadrant2";
-const WORD_SOURCES: readonly WordSource[] = ["combined", "majority", "quadrant0", "quadrant1", "quadrant2"];
-
-function readWord(soft: readonly Float64Array[], tileIndex: number, polarity: 1 | -1, source: WordSource): number {
-  let word = 0;
-  for (let bit = 0; bit < TILE_BITS; bit++) {
-    const at = tileIndex * TILE_BITS + bit;
-    let one: boolean;
-    if (source === "combined") {
-      one = soft.reduce((sum, plane) => sum + (plane[at] ?? 0), 0) * polarity > 0;
-    } else if (source === "majority") {
-      one = soft.filter((plane) => (plane[at] ?? 0) * polarity > 0).length >= 2;
-    } else {
-      one = (soft[Number(source.slice(-1))]?.[at] ?? 0) * polarity > 0;
-    }
-    word = ((word << 1) | (one ? 1 : 0)) >>> 0;
-  }
-  return word;
-}
-
-function decodeHeaderWords(
-  soft: readonly Float64Array[]
-): { words: number[]; source: WordSource; inverted: boolean } | undefined {
-  for (const polarity of [1, -1] as const) {
-    for (const source of WORD_SOURCES) {
-      const words = Array.from({ length: HEADER_WORD_COUNT }, (_, tile) => readWord(soft, tile, polarity, source));
-      if (words[0] === HEADER_MAGIC && crc32Words(words.slice(0, HEADER_WORD_COUNT - 1)) === words[HEADER_WORD_COUNT - 1]) {
-        return { words, source, inverted: polarity === -1 };
-      }
-    }
-  }
-  return undefined;
-}
-
-function isValidPointRecord(word: number, pointIndex: number): boolean {
-  return pointRecordCrc8(pointIndex, word >>> 8) === (word & 0xff);
-}
-
-// A record is trusted only if its CRC passes and at least one quadrant copy
-// agrees exactly (soft-combined result), or two copies agree with each other.
-function decodePointRecord(soft: readonly Float64Array[], pointIndex: number, polarity: 1 | -1): number | undefined {
-  const tileIndex = DATA_TILES_X + pointIndex;
-  const copies = [0, 1, 2].map((quadrant) => readWord(soft, tileIndex, polarity, `quadrant${quadrant}` as WordSource));
-  const combined = readWord(soft, tileIndex, polarity, "combined");
-  if (isValidPointRecord(combined, pointIndex) && copies.includes(combined)) {
-    return combined;
-  }
-  return copies.find(
-    (copy) => isValidPointRecord(copy, pointIndex) && copies.filter((other) => other === copy).length >= 2
+    false
   );
 }
 
-function sampleRgbBilinear(frame: RgbFrame, rect: QuadrantRect, x: number, y: number): [number, number, number] {
-  const px = Math.min(Math.max(x - 0.5, 0), rect.width - 1);
-  const py = Math.min(Math.max(y - 0.5, 0), rect.height - 1);
-  const x0 = Math.floor(px);
-  const y0 = Math.floor(py);
-  const x1 = Math.min(x0 + 1, rect.width - 1);
-  const y1 = Math.min(y0 + 1, rect.height - 1);
-  const fx = px - x0;
-  const fy = py - y0;
-  const at = (sx: number, sy: number, channel: number) =>
-    frame.data[((rect.y0 + sy) * frame.width + rect.x0 + sx) * 3 + channel] ?? 0;
-  return [0, 1, 2].map((channel) =>
-    Math.round(
-      (at(x0, y0, channel) * (1 - fx) + at(x1, y0, channel) * fx) * (1 - fy) +
-        (at(x0, y1, channel) * (1 - fx) + at(x1, y1, channel) * fx) * fy
-    )
-  ) as [number, number, number];
-}
+function exportDebugPackedPanelMaps(
+  frameSet: FrameSet,
+  debugDir: string,
+  cleanExisting: boolean,
+  finalWidth: number,
+  finalHeight: number,
+  panelOffsetFromRight: number,
+  mapName: string,
+  scaleFlags: "bilinear" | "neighbor"
+): void {
+  const mapDir = join(debugDir, mapName);
+  mkdirSync(mapDir, { recursive: true });
 
-export function decodeCaptureFrame(frame: RgbFrame): CaptureFrameDecode {
-  const soft = readSoftBits(frame, false);
-  const header = decodeHeaderWords(soft);
-  if (!header) {
-    return {
-      ok: false,
-      reason: decodeHeaderWords(readSoftBits(frame, true))
-        ? "header only decodes with the frame flipped vertically; the shader's render-target orientation assumption is wrong for this capture"
-        : "no valid header (magic/CRC mismatch); is the CameraDataHUD visible in this frame with Lidar Mode on?",
-    };
-  }
-
-  const word = (index: number) => header.words[index] ?? 0;
-  const rgbRect = getQuadrantRects(frame.width, frame.height).rgb;
-  const projection = {
-    p00: floatFromBits(word(8)),
-    p11: floatFromBits(word(9)),
-    p02: floatFromBits(word(10)),
-    p12: floatFromBits(word(11)),
-  };
-  const renderWidth = word(12) >>> 16;
-  const renderHeight = word(12) & 0xffff;
-  const scanSeed = word(13);
-  const metadata: LidarFrameMetadata = {
-    photoPos: { x: floatFromBits(word(1)), y: floatFromBits(word(2)), z: floatFromBits(word(3)) },
-    photoRot: normalizeQuat({
-      x: floatFromBits(word(4)),
-      y: floatFromBits(word(5)),
-      z: floatFromBits(word(6)),
-      w: floatFromBits(word(7)),
-    }),
-    photoIntrinsics: {
-      fx: (projection.p00 * rgbRect.width) / 2,
-      fy: (projection.p11 * rgbRect.height) / 2,
-      cx: ((1 - projection.p02) * rgbRect.width) / 2,
-      cy: ((1 + projection.p12) * rgbRect.height) / 2,
-    },
-    projection,
-    renderWidth,
-    renderHeight,
-    scanSeed,
-  };
-  if (renderWidth === 0 || renderHeight === 0) {
-    return { ok: false, reason: `header has an invalid render size ${renderWidth}x${renderHeight}` };
-  }
-
-  const polarity = header.inverted ? -1 : 1;
-  const points: DecodedCapturePoint[] = [];
-  let pointsEmpty = 0;
-  let pointsRejected = 0;
-  for (let index = 0; index < POINTS_PER_FRAME; index++) {
-    const record = decodePointRecord(soft, index, polarity);
-    if (record === undefined) {
-      pointsRejected++;
-      continue;
-    }
-    const code = record >>> 8;
-    if (code === 0) {
-      pointsEmpty++;
-      continue;
-    }
-
-    const texel = getPointSampleTexel(index, scanSeed, renderWidth, renderHeight);
-    const imageU = (texel.x + 0.5) / renderWidth;
-    const imageV = (texel.y + 0.5) / renderHeight;
-    const depth = depthFromCode(code);
-    // Unity camera space: x right, y up, z forward (eye depth).
-    const local: Vec3 = {
-      x: (depth * (2 * imageU - 1 + projection.p02)) / projection.p00,
-      y: (depth * (1 - 2 * imageV + projection.p12)) / projection.p11,
-      z: depth,
-    };
-    points.push({
-      index,
-      imageU,
-      imageV,
-      depth,
-      positionWorld: addVec3(metadata.photoPos, rotateVecByQuat(local, metadata.photoRot)),
-      color: sampleRgbBilinear(frame, rgbRect, imageU * rgbRect.width, imageV * rgbRect.height),
-    });
-  }
-
-  return {
-    ok: true,
-    metadata,
-    points,
-    stats: {
-      headerSource: header.source,
-      inverted: header.inverted,
-      pointsWithDepth: points.length,
-      pointsEmpty,
-      pointsRejected,
-    },
-  };
-}
-
-export type CaptureRecordStatus = "valid" | "empty" | "rejected";
-
-export type CaptureRecordInspection = {
-  index: number;
-  status: CaptureRecordStatus;
-  // Accepted 32-bit record word (depth code << 8 | CRC-8); undefined when rejected.
-  word: number | undefined;
-  // Polarity-corrected word read from each data quadrant on its own (0 = top-right, 1 = bottom-left, 2 = bottom-right).
-  copies: [number, number, number];
-  // Word obtained by soft-combining all three quadrants.
-  combined: number;
-};
-
-// Health of one tile in each data quadrant, measured against the reference
-// word: the accepted word, or the soft-combined word where nothing was accepted.
-export type CaptureTileInspection = {
-  // Bits whose hard decision differs from the reference word (0..32).
-  bitErrors: [number, number, number];
-  // Mean polarity-corrected soft value toward the reference bits, clamped to
-  // -1..1 (1 = every bit decided cleanly, <= 0 = bits flipped).
-  margin: [number, number, number];
-  // Mean absolute Manchester pair difference before per-tile normalisation, as
-  // a fraction of full scale (an undamaged tile reads about 0.5).
-  contrast: [number, number, number];
-};
-
-export type CaptureFrameInspection = {
-  decode: CaptureFrameDecode;
-  // Header words as accepted by the decoder; undefined when no header decodes.
-  header: { words: number[]; source: string; inverted: boolean } | undefined;
-  // DATA_TILES_X * DATA_TILES_Y tiles, row-major (row 0 = header tiles).
-  tiles: CaptureTileInspection[];
-  // One entry per point index; empty when the header did not decode.
-  records: CaptureRecordInspection[];
-};
-
-// Diagnostic companion of decodeCaptureFrame: same decode (returned verbatim)
-// plus per-record status and per-tile quadrant health.
-export function inspectCaptureFrame(frame: RgbFrame): CaptureFrameInspection {
-  const decode = decodeCaptureFrame(frame);
-  const rawContrast: Float64Array[] = [];
-  const soft = readSoftBits(frame, false, rawContrast);
-  const header = decodeHeaderWords(soft);
-  const polarity = header?.inverted ? -1 : 1;
-  const tileCount = DATA_TILES_X * DATA_TILES_Y;
-
-  const reference = Array.from({ length: tileCount }, (_, tile) => readWord(soft, tile, polarity, "combined"));
-  if (header) {
-    for (let tile = 0; tile < DATA_TILES_X; tile++) {
-      reference[tile] = header.words[tile] ?? 0;
-    }
-  }
-
-  const records: CaptureRecordInspection[] = [];
-  if (header && decode.ok) {
-    for (let index = 0; index < POINTS_PER_FRAME; index++) {
-      const tileIndex = DATA_TILES_X + index;
-      const copies = [0, 1, 2].map((quadrant) =>
-        readWord(soft, tileIndex, polarity, `quadrant${quadrant}` as WordSource)
-      ) as [number, number, number];
-      const combined = readWord(soft, tileIndex, polarity, "combined");
-      const word = decodePointRecord(soft, index, polarity);
-      records.push({
-        index,
-        status: word === undefined ? "rejected" : word >>> 8 === 0 ? "empty" : "valid",
-        word,
-        copies,
-        combined,
-      });
-      reference[tileIndex] = word ?? combined;
-    }
-  }
-
-  const tiles: CaptureTileInspection[] = [];
-  for (let tile = 0; tile < tileCount; tile++) {
-    const expected = reference[tile] ?? 0;
-    const bitErrors: number[] = [];
-    const margin: number[] = [];
-    const contrast: number[] = [];
-    for (let quadrant = 0; quadrant < DATA_QUADRANT_COUNT; quadrant++) {
-      const plane = soft[quadrant];
-      let errors = 0;
-      let marginSum = 0;
-      for (let bit = 0; bit < TILE_BITS; bit++) {
-        const value = (plane?.[tile * TILE_BITS + bit] ?? 0) * polarity;
-        const expectedOne = ((expected >>> (TILE_BITS - 1 - bit)) & 1) === 1;
-        if ((value > 0) !== expectedOne) {
-          errors++;
-        }
-        marginSum += Math.min(Math.max(expectedOne ? value : -value, -1), 1);
-      }
-      bitErrors.push(errors);
-      margin.push(marginSum / TILE_BITS);
-      contrast.push(rawContrast[quadrant]?.[tile] ?? 0);
-    }
-    tiles.push({
-      bitErrors: bitErrors as [number, number, number],
-      margin: margin as [number, number, number],
-      contrast: contrast as [number, number, number],
-    });
-  }
-
-  return {
-    decode,
-    header: header ? { words: header.words, source: header.source, inverted: header.inverted } : undefined,
-    tiles,
-    records,
-  };
-}
-
-export function readRgbImage(imagePath: string): RgbFrame {
-  const { width, height } = getMediaDimensions(imagePath);
-  const data = runOrThrow("ffmpeg", [
-    ...FFMPEG_QUIET_ARGS,
-    "-i",
-    imagePath,
-    "-frames:v",
-    "1",
-    "-f",
-    "rawvideo",
-    "-pix_fmt",
-    "rgb24",
-    "pipe:1",
-  ]);
-  if (data.length !== width * height * 3) {
-    throw new Error(`Unexpected RGB byte count for ${imagePath}: expected ${width * height * 3}, got ${data.length}`);
-  }
-  return { data, width, height };
-}
-
-export function decodeCaptureImageFile(imagePath: string): CaptureFrameDecode {
-  return decodeCaptureFrame(readRgbImage(imagePath));
-}
-
-// Streams every frame of an ffmpeg input as rgb24 without buffering the whole
-// sequence. `onFrame` must not keep the buffer; it is reused.
-export async function forEachRgbFrame(
-  inputArgs: readonly string[],
-  width: number,
-  height: number,
-  onFrame: (frame: RgbFrame, index: number) => void
-): Promise<number> {
-  const args = [...FFMPEG_QUIET_ARGS, ...inputArgs, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"];
-  if (DEBUG_MODE) {
-    console.log(`[exec] ffmpeg ${args.join(" ")}`);
-  }
-  const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
-  const closed = new Promise<number | null>((resolveClose, rejectClose) => {
-    child.once("error", rejectClose);
-    child.once("close", resolveClose);
-  });
-  const stderrChunks: Buffer[] = [];
-  child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
-
-  const frameBytes = width * height * 3;
-  const frame: RgbFrame = { data: Buffer.allocUnsafe(frameBytes), width, height };
-  let filled = 0;
-  let frameCount = 0;
-  for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
-    let offset = 0;
-    while (offset < chunk.length) {
-      const copied = chunk.copy(frame.data, filled, offset, Math.min(chunk.length, offset + frameBytes - filled));
-      filled += copied;
-      offset += copied;
-      if (filled === frameBytes) {
-        onFrame(frame, frameCount++);
-        filled = 0;
+  if (cleanExisting) {
+    for (const name of readdirSync(mapDir)) {
+      if (
+        frameSet.kind === "image-folder"
+          ? name.toLowerCase().endsWith(`.${mapName}.png`)
+          : name.startsWith(`${mapName}_`) && name.toLowerCase().endsWith(".png")
+      ) {
+        rmSync(join(mapDir, name));
       }
     }
   }
 
-  const code = await closed;
-  if (code !== 0) {
-    throw new Error(`ffmpeg failed with code ${code}.\n${Buffer.concat(stderrChunks).toString("utf8")}`);
-  }
-  if (filled !== 0) {
-    throw new Error(`ffmpeg produced a partial frame (${filled} of ${frameBytes} bytes)`);
-  }
-  return frameCount;
-}
-
-async function decodeAllCaptureFrames(
-  frameSet: LidarFrameSet,
-  width: number,
-  height: number
-): Promise<CaptureFrameDecode[]> {
+  const reconstructionFilter = getMapReconstructionFilterGraph(finalWidth, finalHeight, panelOffsetFromRight, mapName, scaleFlags);
   if (frameSet.kind === "image-folder") {
-    return frameSet.captureFramePaths.map((framePath) => decodeCaptureImageFile(framePath));
+    for (const framePath of frameSet.framePaths) {
+      runSingleImageFfmpeg(
+        framePath,
+        join(mapDir, `${basename(framePath)}.${mapName}.png`),
+        ["-filter_complex", reconstructionFilter, "-map", "[out]"]
+      );
+    }
+    return;
   }
 
-  const decodes: CaptureFrameDecode[] = [];
-  const frameCount = await forEachRgbFrame(
-    ["-start_number", "1", "-i", join(frameSet.captureFramesDir, FRAME_SEQUENCE_PATTERN)],
-    width,
-    height,
-    (frame) => {
-      decodes.push(decodeCaptureFrame(frame));
-    }
+  const frArgs = GLOBAL_FRAME_RATE ? ["-framerate", String(GLOBAL_FRAME_RATE)] : [];
+  runOrThrow(
+    "ffmpeg",
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-y",
+      ...frArgs,
+      "-start_number",
+      "1",
+      "-i",
+      join(frameSet.framesDir, "frame_%06d.png"),
+      "-fps_mode",
+      "passthrough",
+      "-filter_complex",
+      reconstructionFilter,
+      "-map",
+      "[out]",
+      join(mapDir, `${mapName}_%06d.png`),
+    ],
+    false
   );
-  if (frameCount !== frameSet.captureFramePaths.length) {
-    throw new Error(`Decoded frame count (${frameCount}) does not match frame count (${frameSet.captureFramePaths.length}).`);
-  }
-  return decodes;
 }
 
-// ===========================================================================
-// COLMAP export (shared by both modes)
-// ===========================================================================
+
+
 
 function choosePose(meta: FrameMetadata): Pose {
   return { cameraPositionWorld: meta.photoPos, cameraRotationWorld: meta.photoRot };
@@ -1730,7 +1283,7 @@ function toColmapCameraLine(cameraId: number, definition: string): string {
 }
 
 export function buildColmapCameraAssignments(
-  metadataByFrame: ReadonlyArray<FrameMetadata | undefined>,
+  metadataByFrame: readonly FrameMetadata[],
   keptFrameIndices: readonly number[],
   width: number,
   height: number,
@@ -1746,13 +1299,7 @@ export function buildColmapCameraAssignments(
   }
 
   if (!extractAllCameras) {
-    const firstKept = keptFrameIndices[0];
-    const definition = toColmapCameraDefinition(
-      width,
-      height,
-      fovDeg,
-      firstKept === undefined ? undefined : metadataByFrame[firstKept]?.photoIntrinsics
-    );
+    const definition = toColmapCameraDefinition(width, height, fovDeg, metadataByFrame[0]?.photoIntrinsics);
     for (const frameIndex of keptFrameIndices) {
       cameraIdByFrameIndex[frameIndex] = 1;
     }
@@ -1784,213 +1331,466 @@ export function buildColmapCameraAssignments(
 }
 
 // ===========================================================================
-// Pipeline
+// Lidar mode (--lidar). Layout written by CameraShader.shader with Lidar Mode
+// on; keep in sync. 2x2 split, each quadrant floor(W/2) x floor(H/2):
+//   top-left RGB              | top-right depth (15-bit code)
+//   bottom-left strip+codebook | bottom-right normals (15-bit code)
+// Codes are 3 base-32 digits (reflected Gray, R high) at 32 levels per channel.
+// The codebook holds every level combination after the same post-processing
+// as the data, so pixels are decoded by nearest codebook colour, which undoes
+// any per-pixel colour mapping (tonemapping, grading, tint, dithering).
 // ===========================================================================
+export const LIDAR_DEPTH_MIN_METERS = 0.01;
+export const LIDAR_DEPTH_MAX_METERS = 1000;
+const LIDAR_DEPTH_CODE_SPAN = 32766; // depth codes 1..32767, 0 = no surface
+const LIDAR_NORMAL_NONE = 32767;
+const LIDAR_OCT_STEPS = 180; // normals: 181 x 181 octahedral grid
+const LIDAR_LEVELS = 32;
+const LIDAR_CODES = LIDAR_LEVELS ** 3;
+const LIDAR_CODEBOOK_ORIGIN_X = 128; // from the bottom-left corner, y up
+const LIDAR_CODEBOOK_CELL = 2;
+const LIDAR_CODEBOOK_COLS = 256;
+const LIDAR_CODEBOOK_ROWS = 128;
+const LIDAR_MIN_WIDTH = LIDAR_CODEBOOK_ORIGIN_X + LIDAR_CODEBOOK_COLS * LIDAR_CODEBOOK_CELL;
+const LIDAR_MIN_HEIGHT = Math.max(STRIP_HEIGHT, LIDAR_CODEBOOK_ROWS * LIDAR_CODEBOOK_CELL);
+// A pixel decodes only when its nearest codebook colour is clearly nearer than
+// the second nearest, and within this distance (8-bit units).
+const LIDAR_MAX_MATCH_DISTANCE = 8;
+const LIDAR_MATCH_RATIO = 0.6;
+const LIDAR_MIN_CODEBOOK_SPACING = 2;
 
-// One decoded frame, independent of the capture mode.
-type FrameDecodeResult =
-  | { ok: true; metadata: FrameMetadata; points: readonly DecodedCapturePoint[]; stats?: CaptureDecodeStats }
-  | { ok: false; reason: string };
+type RgbImage = { data: Buffer; width: number; height: number };
 
-// Everything the COLMAP export needs, produced by one of the mode pipelines.
-type PreparedFrames = {
-  kind: "video" | "image-folder";
-  // Frames the metadata was decoded from, one per COLMAP image.
-  sourceFramePaths: readonly string[];
-  // Images referenced by images.txt, parallel to sourceFramePaths.
-  imagePaths: readonly string[];
-  imageWidth: number;
-  imageHeight: number;
-  decodes: FrameDecodeResult[];
-};
-
-type OutputDirs = {
-  outputRoot: string;
-  imagesDir: string;
-  masksDir: string;
-  depthDir: string;
-  normalDir: string;
-  // Lidar mode only: full 2x2 frames extracted from a video.
-  captureFramesDir: string;
-  debugDir: string | undefined;
-};
-
-function readFolderFrameDimensions(
-  framePaths: readonly string[],
-  minWidth: number,
-  minHeight: number,
-  layoutName: string
-): { width: number; height: number } {
-  let expectedWidth: number | undefined;
-  let expectedHeight: number | undefined;
-  for (const framePath of framePaths) {
-    const dimensions = getMediaDimensions(framePath);
-    if (
-      !Number.isInteger(dimensions.width) ||
-      !Number.isInteger(dimensions.height) ||
-      dimensions.width < minWidth ||
-      dimensions.height < minHeight
-    ) {
-      throw new Error(
-        `Image is too small for the ${layoutName}: ${framePath} is ${dimensions.width}x${dimensions.height}; minimum is ${minWidth}x${minHeight}`
-      );
-    }
-    if (expectedWidth === undefined || expectedHeight === undefined) {
-      expectedWidth = dimensions.width;
-      expectedHeight = dimensions.height;
-    } else if (dimensions.width !== expectedWidth || dimensions.height !== expectedHeight) {
-      throw new Error(
-        `Image dimensions do not match first frame: ${framePath} is ${dimensions.width}x${dimensions.height}; expected ${expectedWidth}x${expectedHeight}`
-      );
-    }
+function readRgb24(imagePath: string, width: number, height: number): RgbImage {
+  const data = runOrThrow("ffmpeg", [
+    "-hide_banner", "-loglevel", "error",
+    "-i", imagePath,
+    "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+  ]);
+  if (data.length !== width * height * 3) {
+    throw new Error(`Expected ${width}x${height} RGB from ${imagePath}, got ${data.length} bytes`);
   }
-  if (expectedWidth === undefined || expectedHeight === undefined) {
-    throw new Error("No frames were found.");
-  }
-  return { width: expectedWidth, height: expectedHeight };
+  return { data, width, height };
 }
 
-// HUD mode: frames are used as-is; the metadata strip (and any depth/normal
-// panels) are masked out.
-function prepareHudFrames(
-  opts: CliOptions,
-  inputKind: "video" | "image-folder",
-  dirs: OutputDirs,
-  folderFramePaths: readonly string[] | undefined
-): PreparedFrames {
+function writeRawImage(outputPath: string, data: Buffer, width: number, height: number, pixFmt: "rgb24" | "gray16be"): void {
+  const rawPath = `${outputPath}.raw.tmp`;
+  writeFileSync(rawPath, data);
+  try {
+    runOrThrow("ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "rawvideo", "-pix_fmt", pixFmt, "-s", `${width}x${height}`, "-i", rawPath,
+      "-frames:v", "1", "-update", "1", outputPath,
+    ], false);
+  } finally {
+    rmSync(rawPath, { force: true });
+  }
+}
+
+function writeNpyFloat32(outputPath: string, data: Float32Array, height: number, width: number): void {
+  let header = `{'descr': '<f4', 'fortran_order': False, 'shape': (${height}, ${width}), }`;
+  header += " ".repeat((64 - ((10 + header.length + 1) % 64)) % 64) + "\n";
+  const preamble = Buffer.alloc(10);
+  preamble.write("\x93NUMPY", 0, "latin1");
+  preamble[6] = 1;
+  preamble[7] = 0;
+  preamble.writeUInt16LE(header.length, 8);
+  writeFileSync(outputPath, Buffer.concat([preamble, Buffer.from(header, "latin1"), Buffer.from(data.buffer, data.byteOffset, data.byteLength)]));
+}
+
+// Levels index (r * 1024 + g * 32 + b) -> 15-bit code (inverse reflected Gray).
+function lidarLevelsToCode(levelsIndex: number): number {
+  const d2 = levelsIndex >> 10;
+  let d1 = (levelsIndex >> 5) & 31;
+  let d0 = levelsIndex & 31;
+  if (d2 & 1) d1 = 31 - d1;
+  const prefix = (d2 << 5) | d1;
+  if (prefix & 1) d0 = 31 - d0;
+  return (prefix << 5) | d0;
+}
+
+// Codebook cell (x right, y up) -> levels index; mirrors LidarCodebookLevels.
+function lidarCodebookLevelsIndex(cellX: number, cellY: number): number {
+  const tileCol = cellX >> 5;
+  const tileRow = cellY >> 5;
+  const b = tileCol & 1 ? 31 - (cellX & 31) : cellX & 31;
+  const g = tileRow & 1 ? 31 - (cellY & 31) : cellY & 31;
+  const r = tileRow * 8 + (tileRow & 1 ? 7 - tileCol : tileCol);
+  return (r << 10) | (g << 5) | b;
+}
+
+// Nearest-colour decoder built from one frame's codebook.
+class LidarCodebook {
+  private readonly colours = new Float32Array(LIDAR_CODES * 3);
+  private readonly bucketStart = new Int32Array(32 ** 3 + 1);
+  private readonly bucketEntries = new Int32Array(LIDAR_CODES);
+  private readonly cache = new Map<number, number>();
+  private readonly ambiguous = new Uint8Array(LIDAR_CODES);
+  /** Fraction of codebook colours within LIDAR_MIN_CODEBOOK_SPACING of another one. */
+  readonly ambiguousFraction: number;
+
+  constructor(frame: RgbImage) {
+    for (let cellY = 0; cellY < LIDAR_CODEBOOK_ROWS; cellY++) {
+      for (let cellX = 0; cellX < LIDAR_CODEBOOK_COLS; cellX++) {
+        const index = lidarCodebookLevelsIndex(cellX, cellY);
+        for (let dy = 0; dy < LIDAR_CODEBOOK_CELL; dy++) {
+          const row = frame.height - 1 - (cellY * LIDAR_CODEBOOK_CELL + dy);
+          for (let dx = 0; dx < LIDAR_CODEBOOK_CELL; dx++) {
+            const at = (row * frame.width + LIDAR_CODEBOOK_ORIGIN_X + cellX * LIDAR_CODEBOOK_CELL + dx) * 3;
+            for (let c = 0; c < 3; c++) this.colours[index * 3 + c]! += frame.data[at + c]! / LIDAR_CODEBOOK_CELL ** 2;
+          }
+        }
+      }
+    }
+    // Bucket the colours on an 8-unit grid (counting sort).
+    const bucketOf = new Int32Array(LIDAR_CODES);
+    for (let i = 0; i < LIDAR_CODES; i++) {
+      bucketOf[i] = this.bucketIndex(this.colours[i * 3]!, this.colours[i * 3 + 1]!, this.colours[i * 3 + 2]!);
+      this.bucketStart[bucketOf[i]! + 1]!++;
+    }
+    for (let b = 0; b < 32 ** 3; b++) this.bucketStart[b + 1]! += this.bucketStart[b]!;
+    const fill = this.bucketStart.slice(0, 32 ** 3);
+    for (let i = 0; i < LIDAR_CODES; i++) this.bucketEntries[fill[bucketOf[i]!]!++] = i;
+
+    // Colours the post-processing squeezed next to another one cannot be
+    // told apart from it under pixel noise, so they never decode.
+    let ambiguous = 0;
+    for (let i = 0; i < LIDAR_CODES; i++) {
+      const [, , nearestOther] = this.nearestTwo(this.colours[i * 3]!, this.colours[i * 3 + 1]!, this.colours[i * 3 + 2]!, i);
+      if (nearestOther < LIDAR_MIN_CODEBOOK_SPACING ** 2) {
+        this.ambiguous[i] = 1;
+        ambiguous++;
+      }
+    }
+    this.ambiguousFraction = ambiguous / LIDAR_CODES;
+  }
+
+  private bucketIndex(r: number, g: number, b: number): number {
+    const q = (v: number) => Math.min(31, Math.max(0, Math.floor(v / 8)));
+    return (q(r) << 10) | (q(g) << 5) | q(b);
+  }
+
+  // [best entry, squared distance to the second best] within the 3x3x3
+  // neighbouring buckets (exact up to 8 units); `skip` excludes one entry.
+  private nearestTwo(r: number, g: number, b: number, skip = -1): [number, number, number] {
+    let best = -1, bestD = Infinity, secondD = Infinity;
+    const br = Math.floor(r / 8), bg = Math.floor(g / 8), bb = Math.floor(b / 8);
+    for (let ir = Math.max(0, br - 1); ir <= Math.min(31, br + 1); ir++) {
+      for (let ig = Math.max(0, bg - 1); ig <= Math.min(31, bg + 1); ig++) {
+        for (let ib = Math.max(0, bb - 1); ib <= Math.min(31, bb + 1); ib++) {
+          const bucket = (ir << 10) | (ig << 5) | ib;
+          for (let k = this.bucketStart[bucket]!; k < this.bucketStart[bucket + 1]!; k++) {
+            const e = this.bucketEntries[k]!;
+            if (e === skip) continue;
+            const d = (this.colours[e * 3]! - r) ** 2 + (this.colours[e * 3 + 1]! - g) ** 2 + (this.colours[e * 3 + 2]! - b) ** 2;
+            if (d < bestD) { secondD = bestD; bestD = d; best = e; }
+            else if (d < secondD) secondD = d;
+          }
+        }
+      }
+    }
+    return [best, secondD, bestD];
+  }
+
+  /** 15-bit code of the pixel at byte offset `at`, or -1 when it matches no codebook colour clearly. */
+  decode(data: Buffer, at: number): number {
+    const key = (data[at]! << 16) | (data[at + 1]! << 8) | data[at + 2]!;
+    const cached = this.cache.get(key);
+    if (cached !== undefined) return cached;
+    const [best, secondD, bestD] = this.nearestTwo(data[at]!, data[at + 1]!, data[at + 2]!);
+    const ok = best >= 0 && !this.ambiguous[best] && bestD <= LIDAR_MAX_MATCH_DISTANCE ** 2 && bestD <= LIDAR_MATCH_RATIO ** 2 * secondD;
+    const code = ok ? lidarLevelsToCode(best) : -1;
+    this.cache.set(key, code);
+    return code;
+  }
+}
+
+// Octahedral normal code -> OpenCV unit normal as bytes round((n + 1) / 2 * 255).
+function lidarNormalBytes(code: number, out: Buffer, at: number): void {
+  let x = (Math.floor(code / (LIDAR_OCT_STEPS + 1)) / LIDAR_OCT_STEPS) * 2 - 1;
+  let y = ((code % (LIDAR_OCT_STEPS + 1)) / LIDAR_OCT_STEPS) * 2 - 1;
+  const z = 1 - Math.abs(x) - Math.abs(y);
+  if (z < 0) {
+    [x, y] = [(1 - Math.abs(y)) * (x >= 0 ? 1 : -1), (1 - Math.abs(x)) * (y >= 0 ? 1 : -1)];
+  }
+  const length = Math.hypot(x, y, z);
+  out[at] = Math.round(((x / length + 1) / 2) * 255);
+  out[at + 1] = Math.round(((y / length + 1) / 2) * 255);
+  out[at + 2] = Math.round(((z / length + 1) / 2) * 255);
+}
+
+// Splits every lidar capture frame into images/ (RGB quadrant), depths/,
+// depth_m/ and normals/, and rescales the intrinsics to the quadrant size.
+// Returns the quadrant size.
+function exportLidarQuadrants(
+  frameSet: FrameSet,
+  metadataByFrame: FrameMetadata[],
+  outputRoot: string,
+  width: number,
+  height: number
+): { width: number; height: number } {
+  const qw = Math.floor(width / 2);
+  const qh = Math.floor(height / 2);
+  if (qw < LIDAR_MIN_WIDTH || qh < LIDAR_MIN_HEIGHT) {
+    throw new Error(`Lidar capture ${width}x${height} is too small; each quadrant needs at least ${LIDAR_MIN_WIDTH}x${LIDAR_MIN_HEIGHT}.`);
+  }
+  const depthPngDir = join(outputRoot, "depths");
+  const depthMetersDir = join(outputRoot, "depth_m");
+  const normalsDir = join(outputRoot, "normals");
+  for (const dir of [depthPngDir, depthMetersDir, normalsDir]) mkdirSync(dir, { recursive: true });
+
+  const logRange = Math.log(LIDAR_DEPTH_MAX_METERS / LIDAR_DEPTH_MIN_METERS);
+  const scales: Record<string, { png16_inverse_scale: number; depth_fraction: number }> = {};
+  let worstAmbiguousFraction = 0;
+  let worstRejectedFraction = 0;
+
+  frameSet.framePaths.forEach((framePath, frameIndex) => {
+    const imagePath = frameSet.imagePaths[frameIndex] as string;
+    const name = parse(imagePath).name;
+    const frame = readRgb24(framePath, width, height);
+    const codebook = new LidarCodebook(frame);
+    worstAmbiguousFraction = Math.max(worstAmbiguousFraction, codebook.ambiguousFraction);
+    const px = frame.data;
+    let rejected = 0;
+
+    const rgb = Buffer.alloc(qw * qh * 3);
+    const normals = Buffer.alloc(qw * qh * 3);
+    const depth = new Float32Array(qw * qh);
+    let peakInverse = 0;
+    let depthPixels = 0;
+    for (let y = 0; y < qh; y++) {
+      for (let x = 0; x < qw; x++) {
+        const out = (y * qw + x) * 3;
+        const rgbAt = (y * width + x) * 3;
+        const depthAt = (y * width + qw + x) * 3;
+        const normalAt = ((qh + y) * width + qw + x) * 3;
+        px.copy(rgb, out, rgbAt, rgbAt + 3);
+
+        normals.fill(128, out, out + 3);
+        const code = codebook.decode(px, depthAt);
+        if (code < 0) {
+          depth[out / 3] = NaN; // unreadable pixel
+          rejected++;
+          continue;
+        }
+        if (code === 0) {
+          depth[out / 3] = Infinity;
+          continue;
+        }
+        const meters = LIDAR_DEPTH_MIN_METERS * Math.exp(((code - 1) / LIDAR_DEPTH_CODE_SPAN) * logRange);
+        depth[out / 3] = meters;
+        peakInverse = Math.max(peakInverse, 1 / meters);
+        depthPixels++;
+        const normalCode = codebook.decode(px, normalAt);
+        if (normalCode >= 0 && normalCode !== LIDAR_NORMAL_NONE) lidarNormalBytes(normalCode, normals, out);
+      }
+    }
+    worstRejectedFraction = Math.max(worstRejectedFraction, rejected / depth.length);
+
+    // LichtFeld format (same as depthpro2-run): 16-bit inverse depth scaled
+    // per image, 0 = infinitely far.
+    const inverseScale = peakInverse > 0 ? peakInverse : 1;
+    const inverse16 = Buffer.alloc(qw * qh * 2);
+    for (let i = 0; i < depth.length; i++) {
+      const meters = depth[i]!;
+      inverse16.writeUInt16BE(Number.isFinite(meters) ? Math.round((1 / meters / inverseScale) * 65535) : 0, i * 2);
+    }
+
+    writeRawImage(imagePath, rgb, qw, qh, "rgb24");
+    writeRawImage(join(depthPngDir, `${name}.png`), inverse16, qw, qh, "gray16be");
+    writeRawImage(join(normalsDir, `${name}.png`), normals, qw, qh, "rgb24");
+    writeNpyFloat32(join(depthMetersDir, `${name}.npy`), depth, qh, qw);
+    scales[`${name}.png`] = { png16_inverse_scale: inverseScale, depth_fraction: depthPixels / depth.length };
+
+    const meta = metadataByFrame[frameIndex];
+    if (meta) {
+      const k = meta.photoIntrinsics;
+      meta.photoIntrinsics = { fx: k.fx / 2, fy: Math.abs(k.fy) / 2, cx: k.cx / 2, cy: k.cy / 2 };
+    }
+  });
+
+  writeFileSync(
+    join(depthMetersDir, "scales.json"),
+    JSON.stringify({ note: "depths/<name>.png value v -> metres = 1 / (v / 65535 * png16_inverse_scale), 0 = no surface or unreadable; depth_m/*.npy is metres, inf = no surface, NaN = unreadable pixel", frames: scales }, null, 2),
+    "utf8"
+  );
+  if (worstAmbiguousFraction > 0) {
+    console.warn(
+      `WARNING: the post-processing merges colours: up to ${(worstAmbiguousFraction * 100).toFixed(1)}% of codebook colours ` +
+        `in a frame are under ${LIDAR_MIN_CODEBOOK_SPACING} levels from another. Pixels with those colours are dropped, ` +
+        "and a few nearby ones may still decode wrong."
+    );
+  }
+  if (worstRejectedFraction > 0.01) {
+    console.warn(
+      `WARNING: up to ${(worstRejectedFraction * 100).toFixed(1)}% of depth pixels in a frame matched no codebook colour ` +
+        "clearly (merged colours, bloom, blur or lossy compression); they are NaN in depth_m/ and 0 in depths/."
+    );
+  }
+  console.log(`Wrote RGB quadrants to ${frameSet.framesDir}, depth to ${depthPngDir} and ${depthMetersDir}, normals to ${normalsDir}`);
+  return { width: qw, height: qh };
+}
+
+function main(): void {
+  const argv = typeof Bun !== "undefined" ? Bun.argv : process.argv;
+  const opts = parseArgs(argv);
+  const inputKind = getInputKind(opts.inputPath);
+  if (inputKind === "image-folder" && opts.fps !== undefined) {
+    throw new Error("--fps is only supported for video input.");
+  }
+
+  if (inputKind === "image-folder" && opts.weirdColourFix) {
+    throw new Error("--weird-colour-fix is only supported for video input.");
+  }
+
+  if (opts.lidar && (opts.extractDepth || opts.extractNormals)) {
+    throw new Error("--extract-depth / --extract-normals read the HUD panels; --lidar always writes depth and normals.");
+  }
+
+  DEBUG_MODE = opts.debug;
+  GLOBAL_FRAME_RATE = opts.fps;
+
+  const outputRoot = dirname(opts.inputPath);
+  const inputStem =
+    inputKind === "video" ? basename(opts.inputPath, extname(opts.inputPath)) : basename(opts.inputPath);
+  const framesDir = join(outputRoot, "images");
+  const masksDir = join(outputRoot, "masks");
+  const depthDir = join(outputRoot, "depth");
+  const normalDir = join(outputRoot, "normal");
+  const colmapDir = outputRoot;
+  const debugDir = opts.debugDir
+    ? (isAbsolute(opts.debugDir) ? opts.debugDir : join(outputRoot, opts.debugDir))
+    : undefined;
+  const folderFramePaths = inputKind === "image-folder" ? listFolderFramePaths(opts.inputPath) : undefined;
+
+  if (inputKind === "image-folder") {
+    const normalizedInputPath = resolve(opts.inputPath);
+    const generatedDirs = [
+      framesDir,
+      masksDir,
+      ...(opts.extractDepth ? [depthDir] : []),
+      ...(opts.extractNormals ? [normalDir] : []),
+      ...(debugDir ? [debugDir] : []),
+    ];
+    if (
+      generatedDirs.some((generatedDir) => {
+        const normalizedGeneratedDir = resolve(generatedDir);
+        return process.platform === "win32"
+          ? normalizedGeneratedDir.toLowerCase() === normalizedInputPath.toLowerCase()
+          : normalizedGeneratedDir === normalizedInputPath;
+      })
+    ) {
+      throw new Error(`Input image folder conflicts with generated output directory: ${opts.inputPath}`);
+    }
+  }
+
+  console.log(`${inputKind === "video" ? "Input video" : "Input image folder"}: ${opts.inputPath}`);
+  console.log(`Frames dir: ${framesDir}`);
+  console.log(`COLMAP dir: ${colmapDir}`);
+  console.log(`Capture mode: ${opts.lidar ? "lidar (RGB / depth / normal quadrants)" : "HUD"}`);
+  console.log(`Debug mode: ${opts.debug ? "on" : "off"}`);
+  console.log(`Center data: ${opts.centerData ? "on" : "off"}`);
+  console.log(`Extract depth: ${opts.extractDepth ? "on" : "off"}`);
+  console.log(`Extract normals: ${opts.extractNormals ? "on" : "off"}`);
+  console.log(`Extract all cameras: ${opts.extractAllCameras ? "on" : "off"}`);
+  console.log(`Frame rate: ${GLOBAL_FRAME_RATE ?? "(process all frames)"}`);
+  console.log(`Greenscreen mask: ${opts.greenscreenColor ?? "off"}`);
+  console.log(`Weird colour fix: ${opts.weirdColourFix ? "BT.709 full-range" : "off"}`);
+  if (debugDir) {
+    console.log(`Debug strip export dir: ${debugDir}`);
+  }
+
   let width: number;
   let height: number;
   let frameSet: FrameSet;
   if (inputKind === "video") {
     ({ width, height } = getMediaDimensions(opts.inputPath));
-    const framePaths = extractVideoFrames(opts, dirs.imagesDir);
-    frameSet = { kind: "video", framesDir: dirs.imagesDir, framePaths, imagePaths: framePaths };
+    extractFrames(opts.inputPath, framesDir, opts.cleanFrames, opts.weirdColourFix);
+    const framePaths = listFramePaths(framesDir);
+    if (framePaths.length === 0) {
+      throw new Error("No frames were found.");
+    }
+    frameSet = { kind: "video", framesDir, framePaths, imagePaths: framePaths };
   } else {
+    let expectedWidth: number | undefined;
+    let expectedHeight: number | undefined;
+    for (const framePath of folderFramePaths as readonly string[]) {
+      const dimensions = getMediaDimensions(framePath);
+      if (
+        !Number.isInteger(dimensions.width) ||
+        !Number.isInteger(dimensions.height) ||
+        dimensions.width < STRIP_WIDTH ||
+        dimensions.height < STRIP_HEIGHT
+      ) {
+        throw new Error(
+          `Image is too small for metadata strip: ${framePath} is ${dimensions.width}x${dimensions.height}; minimum is ${STRIP_WIDTH}x${STRIP_HEIGHT}`
+        );
+      }
+      if (expectedWidth === undefined || expectedHeight === undefined) {
+        expectedWidth = dimensions.width;
+        expectedHeight = dimensions.height;
+      } else if (dimensions.width !== expectedWidth || dimensions.height !== expectedHeight) {
+        throw new Error(
+          `Image dimensions do not match first frame: ${framePath} is ${dimensions.width}x${dimensions.height}; expected ${expectedWidth}x${expectedHeight}`
+        );
+      }
+    }
+    width = expectedWidth as number;
+    height = expectedHeight as number;
     const framePaths = folderFramePaths as readonly string[];
-    ({ width, height } = readFolderFrameDimensions(framePaths, STRIP_WIDTH, STRIP_HEIGHT, "metadata strip"));
-    const imagePaths = exportFolderFrames(framePaths, dirs.imagesDir, opts.cleanFrames);
-    frameSet = { kind: "image-folder", framesDir: dirs.imagesDir, framePaths, imagePaths };
+    const imagePaths = exportFolderFrames(framePaths, framesDir, opts.cleanFrames);
+    frameSet = { kind: "image-folder", framesDir, framePaths, imagePaths };
   }
 
-  // Packed map panels, counted from the right edge: depth (if any) is rightmost.
-  const maps = [
-    { enabled: opts.extractNormals, name: "normal", dir: dirs.normalDir, offset: opts.extractDepth ? 1 : 0, flags: "bilinear" },
-    { enabled: opts.extractDepth, name: "depth", dir: dirs.depthDir, offset: 0, flags: "neighbor" },
-  ] as const;
-  const enabledMaps = maps.filter((map) => map.enabled);
+  const framePaths = frameSet.framePaths;
+  const imagePaths = frameSet.imagePaths;
+  const normalPanelOffsetFromRight = opts.extractDepth ? 1 : 0;
+  const extractedMapPanelCount = (opts.extractNormals ? 1 : 0) + (opts.extractDepth ? 1 : 0);
 
-  exportMasks(
-    frameSet.kind,
-    frameSet.framesDir,
-    frameSet.imagePaths,
-    dirs.masksDir,
-    opts.cleanFrames,
-    buildMaskFilter(enabledMaps.length, opts.greenscreenColor)
-  );
-  for (const map of enabledMaps) {
-    exportPackedPanelMaps(frameSet, map.dir, opts.cleanFrames, width, height, map.offset, map.name, map.flags, true);
+  if (!opts.lidar) {
+    exportFrameMasks(frameSet, masksDir, opts.cleanFrames, extractedMapPanelCount, opts.greenscreenColor);
+  }
+  if (opts.extractNormals) {
+    exportPackedPanelMaps(frameSet, normalDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal", "normal", "bilinear");
+  }
+  if (opts.extractDepth) {
+    exportPackedPanelMaps(frameSet, depthDir, opts.cleanFrames, width, height, 0, "depth", "depth", "neighbor");
   }
 
-  if (dirs.debugDir) {
-    exportDebugStrips(frameSet, dirs.debugDir, opts.cleanFrames);
-    for (const map of enabledMaps) {
-      exportPackedPanelMaps(frameSet, join(dirs.debugDir, map.name), opts.cleanFrames, width, height, map.offset, map.name, map.flags, false);
+  if (debugDir) {
+    exportDebugStrips(frameSet, debugDir, opts.cleanFrames);
+    if (opts.extractNormals) {
+      exportDebugPackedPanelMaps(frameSet, debugDir, opts.cleanFrames, width, height, normalPanelOffsetFromRight, "normal", "bilinear");
+    }
+    if (opts.extractDepth) {
+      exportDebugPackedPanelMaps(frameSet, debugDir, opts.cleanFrames, width, height, 0, "depth", "neighbor");
     }
   }
 
-  const decodes: FrameDecodeResult[] = decodeAllFrameMetadata(frameSet).map((metadata) => ({
-    ok: true,
-    metadata,
-    points: [],
-  }));
-
-  return {
-    kind: frameSet.kind,
-    sourceFramePaths: frameSet.framePaths,
-    imagePaths: frameSet.imagePaths,
-    imageWidth: width,
-    imageHeight: height,
-    decodes,
-  };
-}
-
-// Lidar mode: COLMAP images are the RGB quadrant (same FOV, half resolution);
-// the data quadrants carry the pose and the sparse depth samples.
-async function prepareLidarFrames(
-  opts: CliOptions,
-  inputKind: "video" | "image-folder",
-  dirs: OutputDirs,
-  folderFramePaths: readonly string[] | undefined
-): Promise<PreparedFrames> {
-  let width: number;
-  let height: number;
-  let captureFramesDir: string;
-  let captureFramePaths: readonly string[];
-  if (inputKind === "video") {
-    ({ width, height } = getMediaDimensions(opts.inputPath));
-    captureFramesDir = dirs.captureFramesDir;
-    captureFramePaths = extractVideoFrames(opts, captureFramesDir);
-  } else {
-    captureFramesDir = opts.inputPath;
-    captureFramePaths = folderFramePaths as readonly string[];
-    ({ width, height } = readFolderFrameDimensions(
-      captureFramePaths,
-      QUADRANT_CELLS_X * 2,
-      QUADRANT_CELLS_Y * 2,
-      "lidar capture layout"
-    ));
+  const metadataByFrame = decodeAllFrameMetadata(frameSet);
+  if (opts.lidar) {
+    // After the strip is decoded: for video input this overwrites the frames.
+    ({ width, height } = exportLidarQuadrants(frameSet, metadataByFrame, outputRoot, width, height));
+    exportFrameMasks(frameSet, masksDir, opts.cleanFrames, 0, opts.greenscreenColor, false);
   }
-  const imagePaths = exportRgbQuadrantImages(inputKind, captureFramesDir, captureFramePaths, dirs.imagesDir, opts.cleanFrames);
-  const frameSet: LidarFrameSet = { kind: inputKind, captureFramesDir, captureFramePaths, imagesDir: dirs.imagesDir, imagePaths };
-
-  // Masks are only needed for greenscreen keying: the RGB quadrant contains no
-  // encoded data, so nothing else has to be masked out.
-  if (opts.greenscreenColor) {
-    exportMasks(
-      frameSet.kind,
-      frameSet.imagesDir,
-      frameSet.imagePaths,
-      dirs.masksDir,
-      opts.cleanFrames,
-      greenscreenKeyFilters(opts.greenscreenColor).join(",")
-    );
-  }
-
-  const decodes = await decodeAllCaptureFrames(frameSet, width, height);
-  return {
-    kind: frameSet.kind,
-    sourceFramePaths: frameSet.captureFramePaths,
-    imagePaths: frameSet.imagePaths,
-    imageWidth: Math.floor(width / 2),
-    imageHeight: Math.floor(height / 2),
-    decodes,
-  };
-}
-
-function writeColmapOutput(opts: CliOptions, prepared: PreparedFrames, outputRoot: string, inputStem: string): void {
-  const colmapDir = outputRoot;
-  const { sourceFramePaths, imagePaths, imageWidth, imageHeight, decodes } = prepared;
-  const metadataByFrame = decodes.map((decode) => (decode.ok ? decode.metadata : undefined));
 
   mkdirSync(colmapDir, { recursive: true });
+
+  // imagesLines will be created after trimming logic so header matches kept frames
 
   const debugRows: Array<Record<string, unknown>> = [];
   const skippedFrames: Array<{ index: number; frameName: string; reason: string }> = [];
   const validFrameIndices: number[] = [];
   const uncenteredCameraPositions: Vec3[] = [];
 
-  for (let i = 0; i < decodes.length; i++) {
-    const decode = decodes[i];
-    const framePath = sourceFramePaths[i];
-    if (!decode || !framePath) {
-      continue;
-    }
-    if (!decode.ok) {
-      skippedFrames.push({ index: i, frameName: basename(framePath), reason: decode.reason });
+  for (let i = 0; i < metadataByFrame.length; i++) {
+    const meta = metadataByFrame[i];
+    const framePath = framePaths[i];
+    if (!meta || !framePath) {
       continue;
     }
 
-    const skipDecision = shouldSkipDecodedPose(decode.metadata);
+    const skipDecision = shouldSkipDecodedPose(meta);
     if (skipDecision.skip) {
       skippedFrames.push({
         index: i,
@@ -2000,17 +1800,17 @@ function writeColmapOutput(opts: CliOptions, prepared: PreparedFrames, outputRoo
       continue;
     }
 
-    const pose = choosePose(decode.metadata);
+    const pose = choosePose(meta);
     validFrameIndices.push(i);
     uncenteredCameraPositions.push(pose.cameraPositionWorld);
   }
 
   if (validFrameIndices.length === 0) {
-    throw new Error("No valid decoded frames remained after filtering undecodable frames and invalid poses.");
+    throw new Error("No valid decoded frames remained after filtering invalid metadata poses.");
   }
 
   if (skippedFrames.length > 0) {
-    console.warn(`Skipping ${skippedFrames.length} frame(s) without a usable decode:`);
+    console.warn(`Skipping ${skippedFrames.length} frame(s) with invalid decoded poses:`);
     for (const skipped of skippedFrames) {
       console.warn(`  - ${skipped.frameName}: ${skipped.reason}`);
     }
@@ -2033,29 +1833,25 @@ function writeColmapOutput(opts: CliOptions, prepared: PreparedFrames, outputRoo
     );
   }
 
-  // Same transform as the camera centres: recentre, then negate Y
-  // (negative-Y-up convention expected by the downstream viewer).
-  const toColmapWorld = (p: Vec3): Vec3 => {
-    const centered = opts.centerData ? subVec3(p, centerOffset) : p;
-    return { x: centered.x, y: -centered.y, z: centered.z };
-  };
-
   const keptFrameIndices = (() => {
-    if (prepared.kind !== "video") {
+    if (frameSet.kind !== "video") {
       return [...validFrameIndices];
     }
 
     // Trim trailing frames that share the same camera pose (keep first of the stationary tail)
-    const makePoseKey = (meta: FrameMetadata) => {
+    const makePoseKey = (meta: FrameMetadata, centerOffsetLocal: Vec3) => {
       const rawPose = choosePose(meta);
-      const normalizedPos = toColmapWorld(rawPose.cameraPositionWorld);
+      const centered = opts.centerData ? subVec3(rawPose.cameraPositionWorld, centerOffsetLocal) : rawPose.cameraPositionWorld;
+      const normalizedPos = { x: centered.x, y: -centered.y, z: centered.z };
       const q = normalizeQuat(rawPose.cameraRotationWorld);
       // stringify with limited precision to allow small numeric noise
       const pStr = `${normalizedPos.x.toFixed(6)},${normalizedPos.y.toFixed(6)},${normalizedPos.z.toFixed(6)}`;
       const qStr = `${q.x.toFixed(6)},${q.y.toFixed(6)},${q.z.toFixed(6)},${q.w.toFixed(6)}`;
       return `${pStr}|${qStr}`;
     };
-    const allPoseKeys = validFrameIndices.map((frameIndex) => makePoseKey(metadataByFrame[frameIndex] as FrameMetadata));
+    const allPoseKeys = validFrameIndices.map((frameIndex) =>
+      makePoseKey(metadataByFrame[frameIndex] as FrameMetadata, centerOffset)
+    );
     let trimFromIndex: number | null = null;
     if (allPoseKeys.length > 1) {
       let j = allPoseKeys.length - 1;
@@ -2077,8 +1873,8 @@ function writeColmapOutput(opts: CliOptions, prepared: PreparedFrames, outputRoo
   const { cameraLines, cameraIdByFrameIndex } = buildColmapCameraAssignments(
     metadataByFrame,
     keptFrameIndices,
-    imageWidth,
-    imageHeight,
+    width,
+    height,
     opts.fovDeg,
     opts.extractAllCameras
   );
@@ -2096,27 +1892,35 @@ function writeColmapOutput(opts: CliOptions, prepared: PreparedFrames, outputRoo
     "#   POINTS2D[] as (X, Y, POINT3D_ID)",
     `# Number of images: ${keptFrameIndices.length}`,
   ];
-  const points3DLines: string[] = [];
+  
 
   for (const i of keptFrameIndices) {
-    const framePath = sourceFramePaths[i];
+    const framePath = framePaths[i];
     if (!framePath) {
       throw new Error(`Missing frame path for frame index ${i + 1}`);
     }
     if (DEBUG_MODE && (i < 3 || (i + 1) % 100 === 0)) {
-      console.log(`Writing frame ${i + 1}/${sourceFramePaths.length}: ${framePath}`);
+      console.log(`Decoding frame ${i + 1}/${framePaths.length}: ${framePath}`);
     }
 
     const frameName = basename(framePath);
 
-    const decode = decodes[i];
-    if (!decode?.ok) {
+    const meta = metadataByFrame[i];
+    if (!meta) {
       throw new Error(`Missing decoded metadata for frame index ${i + 1}`);
     }
-    const meta = decode.metadata;
     const rawPose = choosePose(meta);
+    const centeredPosition = opts.centerData
+      ? subVec3(rawPose.cameraPositionWorld, centerOffset)
+      : rawPose.cameraPositionWorld;
+    // Export with negative-Y-up convention expected by downstream viewer.
+    const normalizedPosition = {
+      x: centeredPosition.x,
+      y: -centeredPosition.y,
+      z: centeredPosition.z,
+    };
     const pose: Pose = {
-      cameraPositionWorld: toColmapWorld(rawPose.cameraPositionWorld),
+      cameraPositionWorld: normalizedPosition,
       cameraRotationWorld: rawPose.cameraRotationWorld,
     };
     const { qcw, tcw } = worldToCameraPose(pose.cameraPositionWorld, pose.cameraRotationWorld);
@@ -2146,30 +1950,7 @@ function writeColmapOutput(opts: CliOptions, prepared: PreparedFrames, outputRoo
         imageName,
       ].join(" ")
     );
-
-    // Lidar mode: every decoded point is observed exactly once, at the texel
-    // the shader sampled, in this image's pixel coordinates. HUD mode has none.
-    const points2D: string[] = [];
-    decode.points.forEach((point, point2DIndex) => {
-      const point3DId = points3DLines.length + 1;
-      const position = toColmapWorld(point.positionWorld);
-      points2D.push(
-        `${(point.imageU * imageWidth).toFixed(3)} ${(point.imageV * imageHeight).toFixed(3)} ${point3DId}`
-      );
-      points3DLines.push(
-        [
-          point3DId,
-          position.x.toFixed(6),
-          position.y.toFixed(6),
-          position.z.toFixed(6),
-          ...point.color,
-          0,
-          imageId,
-          point2DIndex,
-        ].join(" ")
-      );
-    });
-    imagesLines.push(points2D.join(" "));
+    imagesLines.push("");
 
     debugRows.push({
       frame: frameName,
@@ -2184,20 +1965,14 @@ function writeColmapOutput(opts: CliOptions, prepared: PreparedFrames, outputRoo
         tcw,
       },
       metadata: meta,
-      ...(decode.stats ? { pointDecode: decode.stats } : {}),
     });
   }
 
-  if (opts.lidar && points3DLines.length === 0) {
-    console.warn("No 3D points were decoded; points3D.txt will be empty.");
-  }
-  // HUD mode has no decoded points; COLMAP still gets a single placeholder point.
   const points3DTxt = [
     "# 3D point list with one line of data per point:",
     "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)",
-    ...(opts.lidar
-      ? [`# Number of points: ${points3DLines.length}, mean track length: 1`, ...points3DLines]
-      : ["# Number of points: 1", "1 0 0 0 255 255 255 0"]),
+    "# Number of points: 1",
+    "1 0 0 0 255 255 255 0",
     "",
   ].join("\n");
 
@@ -2206,118 +1981,22 @@ function writeColmapOutput(opts: CliOptions, prepared: PreparedFrames, outputRoo
   writeFileSync(join(colmapDir, "points3D.txt"), points3DTxt, "utf8");
   writeFileSync(join(colmapDir, `${inputStem}.decoded.json`), JSON.stringify(debugRows, null, 2), "utf8");
 
-  console.log(
-    `Processed ${sourceFramePaths.length} frames (wrote ${keptFrameIndices.length} images${opts.lidar ? `, ${points3DLines.length} points` : ""}).`
-  );
+  console.log(`Processed ${framePaths.length} frames (wrote ${keptFrameIndices.length} images).`);
   if (skippedFrames.length > 0) {
-    console.log(`Skipped ${skippedFrames.length} frame(s) without a usable decode.`);
+    console.log(`Skipped ${skippedFrames.length} frame(s) with invalid decoded poses.`);
   }
-}
-
-async function main(): Promise<void> {
-  const argv = typeof Bun !== "undefined" ? Bun.argv : process.argv;
-  const opts = parseArgs(argv);
-  const inputKind = getInputKind(opts.inputPath);
-  if (inputKind === "image-folder" && opts.fps !== undefined) {
-    throw new Error("--fps is only supported for video input.");
+  if (opts.extractDepth) {
+    console.log(`Wrote depth maps to ${depthDir}`);
   }
-
-  if (inputKind === "image-folder" && opts.weirdColourFix) {
-    throw new Error("--weird-colour-fix is only supported for video input.");
+  if (opts.extractNormals) {
+    console.log(`Wrote normal maps to ${normalDir}`);
   }
-
-  if (opts.lidar) {
-    const unsupported = [
-      ...(opts.extractDepth ? ["--extract-depth"] : []),
-      ...(opts.extractNormals ? ["--extract-normals"] : []),
-      ...(opts.debugDir !== undefined ? ["--debug-dir"] : []),
-    ];
-    if (unsupported.length > 0) {
-      throw new Error(`${unsupported.join(", ")} cannot be used with --lidar.`);
-    }
-  }
-
-  DEBUG_MODE = opts.debug;
-  GLOBAL_FRAME_RATE = opts.fps;
-
-  const outputRoot = dirname(opts.inputPath);
-  const inputStem =
-    inputKind === "video" ? basename(opts.inputPath, extname(opts.inputPath)) : basename(opts.inputPath);
-  const dirs: OutputDirs = {
-    outputRoot,
-    imagesDir: join(outputRoot, "images"),
-    masksDir: join(outputRoot, "masks"),
-    depthDir: join(outputRoot, "depth"),
-    normalDir: join(outputRoot, "normal"),
-    captureFramesDir: join(outputRoot, "capture-frames"),
-    debugDir: opts.debugDir
-      ? (isAbsolute(opts.debugDir) ? opts.debugDir : join(outputRoot, opts.debugDir))
-      : undefined,
-  };
-  const folderFramePaths = inputKind === "image-folder" ? listFolderFramePaths(opts.inputPath) : undefined;
-
-  if (inputKind === "image-folder") {
-    const normalizedInputPath = resolve(opts.inputPath);
-    const generatedDirs = opts.lidar
-      ? [dirs.imagesDir, ...(opts.greenscreenColor ? [dirs.masksDir] : [])]
-      : [
-          dirs.imagesDir,
-          dirs.masksDir,
-          ...(opts.extractDepth ? [dirs.depthDir] : []),
-          ...(opts.extractNormals ? [dirs.normalDir] : []),
-          ...(dirs.debugDir ? [dirs.debugDir] : []),
-        ];
-    if (
-      generatedDirs.some((generatedDir) => {
-        const normalizedGeneratedDir = resolve(generatedDir);
-        return process.platform === "win32"
-          ? normalizedGeneratedDir.toLowerCase() === normalizedInputPath.toLowerCase()
-          : normalizedGeneratedDir === normalizedInputPath;
-      })
-    ) {
-      throw new Error(`Input image folder conflicts with generated output directory: ${opts.inputPath}`);
-    }
-  }
-
-  console.log(`${inputKind === "video" ? "Input video" : "Input image folder"}: ${opts.inputPath}`);
-  console.log(`Capture mode: ${opts.lidar ? "lidar" : "HUD"}`);
-  if (opts.lidar && inputKind === "video") {
-    console.log(`Capture frames dir: ${dirs.captureFramesDir}`);
-  }
-  console.log(`Images dir: ${dirs.imagesDir}`);
-  console.log(`COLMAP dir: ${outputRoot}`);
-  console.log(`Debug mode: ${opts.debug ? "on" : "off"}`);
-  console.log(`Center data: ${opts.centerData ? "on" : "off"}`);
-  if (!opts.lidar) {
-    console.log(`Extract depth: ${opts.extractDepth ? "on" : "off"}`);
-    console.log(`Extract normals: ${opts.extractNormals ? "on" : "off"}`);
-  }
-  console.log(`Extract all cameras: ${opts.extractAllCameras ? "on" : "off"}`);
-  console.log(`Frame rate: ${GLOBAL_FRAME_RATE ?? "(process all frames)"}`);
-  console.log(`Greenscreen mask: ${opts.greenscreenColor ?? "off"}`);
-  console.log(`Weird colour fix: ${opts.weirdColourFix ? "BT.709 full-range" : "off"}`);
-  if (dirs.debugDir) {
-    console.log(`Debug strip export dir: ${dirs.debugDir}`);
-  }
-
-  const prepared = opts.lidar
-    ? await prepareLidarFrames(opts, inputKind, dirs, folderFramePaths)
-    : prepareHudFrames(opts, inputKind, dirs, folderFramePaths);
-
-  writeColmapOutput(opts, prepared, outputRoot, inputStem);
-
-  if (!opts.lidar && opts.extractDepth) {
-    console.log(`Wrote depth maps to ${dirs.depthDir}`);
-  }
-  if (!opts.lidar && opts.extractNormals) {
-    console.log(`Wrote normal maps to ${dirs.normalDir}`);
-  }
-  console.log(`Wrote ${join(outputRoot, "cameras.txt")}`);
-  console.log(`Wrote ${join(outputRoot, "images.txt")}`);
-  console.log(`Wrote ${join(outputRoot, "points3D.txt")}`);
-  console.log(`Wrote ${join(outputRoot, `${inputStem}.decoded.json`)}`);
+  console.log(`Wrote ${join(colmapDir, "cameras.txt")}`);
+  console.log(`Wrote ${join(colmapDir, "images.txt")}`);
+  console.log(`Wrote ${join(colmapDir, "points3D.txt")}`);
+  console.log(`Wrote ${join(colmapDir, `${inputStem}.decoded.json`)}`);
 }
 
 if (import.meta.main) {
-  await main();
+  main();
 }

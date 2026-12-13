@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -125,7 +125,7 @@ function usage(): never {
       "  bun run extract-frames-to-colmap.ts <video-or-images-folder> [--clean-frames] [--fov-deg 60] [--debug] [--debug-dir strips_debug] [--no-center-data] [--extract-depth] [--extract-normals] [--extract-all-cameras] [--greenscreen ['#00ff00']] [--weird-colour-fix] [--lidar]",
       "",
       "  --lidar  Lidar Mode capture (CameraDataHUD with Lidar Mode on). Writes the RGB quadrant to images/,",
-      "           depths/ (16-bit inverse depth PNG, LichtFeld format), depth_m/ (float32 metres .npy)",
+      "           depths/ (16-bit inverse depth PNG, LichtFeld format), depth_m/ (float32 metres, zstd-compressed .npy.zst)",
       "           and normals/ (8-bit OpenCV camera space), decoded through the frame's colour codebook so world",
       "           post-processing (tonemapping, grading) is undone. Not combinable with --extract-depth/--extract-normals.",
       "",
@@ -1387,7 +1387,8 @@ export function writeRawImage(outputPath: string, data: Buffer, width: number, h
   }
 }
 
-export function writeNpyFloat32(outputPath: string, data: Float32Array, height: number, width: number): void {
+/** A standard .npy file (v1.0, little-endian float32, C order) holding `data` as height x width. */
+export function npyFloat32Bytes(data: Float32Array, height: number, width: number): Buffer {
   let header = `{'descr': '<f4', 'fortran_order': False, 'shape': (${height}, ${width}), }`;
   header += " ".repeat((64 - ((10 + header.length + 1) % 64)) % 64) + "\n";
   const preamble = Buffer.alloc(10);
@@ -1395,7 +1396,21 @@ export function writeNpyFloat32(outputPath: string, data: Float32Array, height: 
   preamble[6] = 1;
   preamble[7] = 0;
   preamble.writeUInt16LE(header.length, 8);
-  writeFileSync(outputPath, Buffer.concat([preamble, Buffer.from(header, "latin1"), Buffer.from(data.buffer, data.byteOffset, data.byteLength)]));
+  return Buffer.concat([preamble, Buffer.from(header, "latin1"), Buffer.from(data.buffer, data.byteOffset, data.byteLength)]);
+}
+
+export function writeNpyFloat32(outputPath: string, data: Float32Array, height: number, width: number): void {
+  writeFileSync(outputPath, npyFloat32Bytes(data, height, width));
+}
+
+/**
+ * Writes `data` as a zstd-compressed .npy (`outputPath` should end in .npy.zst):
+ * ~40x smaller than plain .npy for Lidar depth, lossless. In Python:
+ *   np.load(io.BytesIO(zstandard.ZstdDecompressor().decompress(path.read_bytes())))
+ */
+export function writeNpyFloat32Zstd(outputPath: string, data: Float32Array, height: number, width: number): void {
+  writeFileSync(`${outputPath}.tmp`, Bun.zstdCompressSync(npyFloat32Bytes(data, height, width), { level: 3 }));
+  renameSync(`${outputPath}.tmp`, outputPath);
 }
 
 // Levels index (r * 1024 + g * 32 + b) -> 15-bit code (inverse reflected Gray).
@@ -1866,9 +1881,9 @@ export function decodeLidarFrame(frame: RgbImage): LidarFrame {
 
 export type LidarScaleEntry = { png16_inverse_scale: number; depth_fraction: number };
 export const LIDAR_SCALES_NOTE =
-  "depths/<name>.png value v -> metres = 1 / (v / 65535 * png16_inverse_scale), 0 = no surface or unreadable; depth_m/*.npy is metres, inf = no surface, NaN = unreadable pixel";
+  "depths/<name>.png value v -> metres = 1 / (v / 65535 * png16_inverse_scale), 0 = no surface or unreadable; depth_m/<name>.npy.zst is a zstd-compressed float32 .npy in metres, inf = no surface, NaN = unreadable pixel";
 
-// Writes a decoded frame as imagePath (RGB) plus depths/<name>.png, depth_m/<name>.npy
+// Writes a decoded frame as imagePath (RGB) plus depths/<name>.png, depth_m/<name>.npy.zst
 // and normals/<name>.png under outputRoot. Returns its scales.json entry.
 export function writeLidarFrameOutputs(outputRoot: string, imagePath: string, frame: LidarFrame): LidarScaleEntry {
   const name = parse(imagePath).name;
@@ -1890,7 +1905,8 @@ export function writeLidarFrameOutputs(outputRoot: string, imagePath: string, fr
   writeRawImage(imagePath, frame.rgb, qw, qh, "rgb24");
   writeRawImage(join(depthPngDir, `${name}.png`), inverse16, qw, qh, "gray16be");
   writeRawImage(join(normalsDir, `${name}.png`), frame.normals, qw, qh, "rgb24");
-  writeNpyFloat32(join(depthMetersDir, `${name}.npy`), depth, qh, qw);
+  writeNpyFloat32Zstd(join(depthMetersDir, `${name}.npy.zst`), depth, qh, qw);
+  rmSync(join(depthMetersDir, `${name}.npy`), { force: true }); // plain copy from an older run of the same frame
   return { png16_inverse_scale: inverseScale, depth_fraction: frame.depthPixels / depth.length };
 }
 

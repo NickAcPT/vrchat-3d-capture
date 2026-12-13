@@ -1425,6 +1425,7 @@ class LidarCodebook {
   private readonly bucketStart = new Int32Array(32 ** 3 + 1);
   private readonly bucketEntries = new Int32Array(LIDAR_CODES);
   private readonly cache = new Map<number, number>();
+  private readonly groupCache = new Map<number, number[]>();
   private readonly ambiguous = new Uint8Array(LIDAR_CODES);
   /** Fraction of codebook colours within LIDAR_MIN_CODEBOOK_SPACING of another one. */
   readonly ambiguousFraction: number;
@@ -1492,16 +1493,167 @@ class LidarCodebook {
     return [best, secondD, bestD];
   }
 
-  /** 15-bit code of the pixel at byte offset `at`, or -1 when it matches no codebook colour clearly. */
-  decode(data: Buffer, at: number): number {
-    const key = (data[at]! << 16) | (data[at + 1]! << 8) | data[at + 2]!;
+  /** Levels index of the codebook colour that 8-bit (r, g, b) clearly matches, or -1. */
+  matchIndex(r: number, g: number, b: number): number {
+    const key = (r << 16) | (g << 8) | b;
     const cached = this.cache.get(key);
     if (cached !== undefined) return cached;
-    const [best, secondD, bestD] = this.nearestTwo(data[at]!, data[at + 1]!, data[at + 2]!);
+    const [best, secondD, bestD] = this.nearestTwo(r, g, b);
     const ok = best >= 0 && !this.ambiguous[best] && bestD <= LIDAR_MAX_MATCH_DISTANCE ** 2 && bestD <= LIDAR_MATCH_RATIO ** 2 * secondD;
-    const code = ok ? lidarLevelsToCode(best) : -1;
-    this.cache.set(key, code);
-    return code;
+    const index = ok ? best : -1;
+    this.cache.set(key, index);
+    return index;
+  }
+
+  /**
+   * When 8-bit (r, g, b) is nearest a codebook colour that another one merged
+   * with (see `ambiguous`), every entry within LIDAR_MIN_CODEBOOK_SPACING of it:
+   * the codes the pixel may hold. Empty otherwise.
+   */
+  mergedGroup(r: number, g: number, b: number): readonly number[] {
+    const key = (r << 16) | (g << 8) | b;
+    const cached = this.groupCache.get(key);
+    if (cached) return cached;
+    const [best, , bestD] = this.nearestTwo(r, g, b);
+    let group: number[] = [];
+    if (best >= 0 && this.ambiguous[best] && bestD <= LIDAR_MAX_MATCH_DISTANCE ** 2) {
+      const cr = this.colours[best * 3]!, cg = this.colours[best * 3 + 1]!, cb = this.colours[best * 3 + 2]!;
+      const br = Math.floor(cr / 8), bg = Math.floor(cg / 8), bb = Math.floor(cb / 8);
+      for (let ir = Math.max(0, br - 1); ir <= Math.min(31, br + 1); ir++) {
+        for (let ig = Math.max(0, bg - 1); ig <= Math.min(31, bg + 1); ig++) {
+          for (let ib = Math.max(0, bb - 1); ib <= Math.min(31, bb + 1); ib++) {
+            const bucket = (ir << 10) | (ig << 5) | ib;
+            for (let k = this.bucketStart[bucket]!; k < this.bucketStart[bucket + 1]!; k++) {
+              const e = this.bucketEntries[k]!;
+              const d = (this.colours[e * 3]! - cr) ** 2 + (this.colours[e * 3 + 1]! - cg) ** 2 + (this.colours[e * 3 + 2]! - cb) ** 2;
+              if (d < LIDAR_MIN_CODEBOOK_SPACING ** 2) group.push(e);
+            }
+          }
+        }
+      }
+    }
+    this.groupCache.set(key, group);
+    return group;
+  }
+
+  colour(index: number, channel: number): number {
+    return this.colours[index * 3 + channel]!;
+  }
+
+  /**
+   * 15-bit code of the pixel at byte offset `at` after subtracting `bias`
+   * (see LidarBias), or -1 when it matches no codebook colour clearly.
+   */
+  decode(data: Buffer, at: number, bias?: readonly [number, number, number]): number {
+    const c = (i: number) => Math.min(255, Math.max(0, Math.round(data[at + i]! - (bias ? bias[i]! : 0))));
+    const index = this.matchIndex(c(0), c(1), c(2));
+    return index < 0 ? -1 : lidarLevelsToCode(index);
+  }
+}
+
+// Some worlds' post-processing (bloom, vignette, lens effects) shifts colours
+// smoothly across the frame, which the codebook in one corner doesn't see. The
+// shift is estimated per tile from the pixels that already decode clearly
+// (unwrapped outwards from the best tile, see the constructor) and subtracted
+// before decoding; refined so more pixels join each pass.
+const LIDAR_BIAS_TILE = 16;
+const LIDAR_BIAS_PASSES = 3;
+const LIDAR_BIAS_MIN_SAMPLES = 12;
+
+class LidarBias {
+  private readonly tilesX: number;
+  private readonly tilesY: number;
+  private field: Float32Array;
+  private readonly out: [number, number, number] = [0, 0, 0];
+
+  /** Quadrant at pixel (qx, qy) of `frame`, qw x qh. */
+  constructor(codebook: LidarCodebook, frame: RgbImage, qx: number, qy: number, qw: number, qh: number) {
+    const T = LIDAR_BIAS_TILE;
+    const tilesX = (this.tilesX = Math.ceil(qw / T));
+    const tilesY = (this.tilesY = Math.ceil(qh / T));
+    const tiles = tilesX * tilesY;
+    this.field = new Float32Array(tiles * 3);
+    const samples = [new Float32Array(T * T), new Float32Array(T * T), new Float32Array(T * T)];
+    const result: [number, number, number] = [0, 0, 0];
+
+    // Median shift of one tile's clearly matching pixels after subtracting `guess`
+    // (or the current field); the sample count, 0 if too few to trust.
+    const estimate = (t: number, guess: readonly number[] | null): number => {
+      const tx = t % tilesX, ty = Math.floor(t / tilesX);
+      let n = 0;
+      for (let y = ty * T; y < Math.min(qh, (ty + 1) * T); y += 2) {
+        for (let x = tx * T; x < Math.min(qw, (tx + 1) * T); x += 2) {
+          const at = ((qy + y) * frame.width + qx + x) * 3;
+          const b = guess ?? this.at(x, y);
+          const c = (i: number) => Math.min(255, Math.max(0, Math.round(frame.data[at + i]! - b[i]!)));
+          const index = codebook.matchIndex(c(0), c(1), c(2));
+          if (index < 0) continue;
+          for (let i = 0; i < 3; i++) samples[i]![n] = frame.data[at + i]! - codebook.colour(index, i);
+          n++;
+        }
+      }
+      if (n < LIDAR_BIAS_MIN_SAMPLES) return 0;
+      for (let i = 0; i < 3; i++) result[i] = samples[i]!.subarray(0, n).sort()[n >> 1]!;
+      return n;
+    };
+
+    // A shift past half a level spacing matches the neighbouring level just as
+    // clearly, so tiles estimated on their own can lock one level off (a whole
+    // region then decodes at the wrong depth). Like phase unwrapping, tiles are
+    // estimated outwards from the one matching best unshifted, each starting from
+    // its estimated neighbours, so the shift can only change gradually.
+    const zero = [0, 0, 0];
+    let seed = 0, seedCount = -1;
+    for (let t = 0; t < tiles; t++) {
+      const n = estimate(t, zero);
+      if (n > seedCount) { seedCount = n; seed = t; }
+    }
+    const known = new Uint8Array(tiles);
+    const set = (t: number, v: readonly number[]) => { for (let i = 0; i < 3; i++) this.field[t * 3 + i] = v[i]!; known[t] = 1; };
+    set(seed, estimate(seed, zero) ? result : zero);
+    const queue = [seed];
+    const guess = [0, 0, 0];
+    for (let head = 0; head < queue.length; head++) {
+      const t = queue[head]!;
+      const tx = t % tilesX, ty = Math.floor(t / tilesX);
+      for (const [nx, ny] of [[tx + 1, ty], [tx - 1, ty], [tx, ty + 1], [tx, ty - 1]] as const) {
+        if (nx < 0 || ny < 0 || nx >= tilesX || ny >= tilesY) continue;
+        const u = ny * tilesX + nx;
+        if (known[u]) continue;
+        // Guess: the mean of the neighbours estimated so far.
+        guess.fill(0);
+        let k = 0;
+        for (const [mx, my] of [[nx + 1, ny], [nx - 1, ny], [nx, ny + 1], [nx, ny - 1]] as const) {
+          if (mx < 0 || my < 0 || mx >= tilesX || my >= tilesY || !known[my * tilesX + mx]) continue;
+          for (let i = 0; i < 3; i++) guess[i]! += this.field[(my * tilesX + mx) * 3 + i]!;
+          k++;
+        }
+        for (let i = 0; i < 3; i++) guess[i]! /= k;
+        set(u, estimate(u, guess) ? result : guess);
+        queue.push(u);
+      }
+    }
+
+    // Refine with the smooth (bilinear) field; tiles with too few samples keep their value.
+    for (let pass = 1; pass < LIDAR_BIAS_PASSES; pass++) {
+      const next = this.field.slice();
+      for (let t = 0; t < tiles; t++) if (estimate(t, null)) for (let i = 0; i < 3; i++) next[t * 3 + i] = result[i]!;
+      this.field = next;
+    }
+  }
+
+  /** Bias at quadrant pixel (x, y), bilinear between tile centres. The result is reused. */
+  at(x: number, y: number): readonly [number, number, number] {
+    const fx = Math.min(this.tilesX - 1, Math.max(0, x / LIDAR_BIAS_TILE - 0.5));
+    const fy = Math.min(this.tilesY - 1, Math.max(0, y / LIDAR_BIAS_TILE - 0.5));
+    const x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const x1 = Math.min(this.tilesX - 1, x0 + 1), y1 = Math.min(this.tilesY - 1, y0 + 1);
+    const wx = fx - x0, wy = fy - y0;
+    for (let i = 0; i < 3; i++) {
+      const v = (tx: number, ty: number) => this.field[(ty * this.tilesX + tx) * 3 + i]!;
+      this.out[i] = (v(x0, y0) * (1 - wx) + v(x1, y0) * wx) * (1 - wy) + (v(x0, y1) * (1 - wx) + v(x1, y1) * wx) * wy;
+    }
+    return this.out;
   }
 }
 
@@ -1544,6 +1696,114 @@ export function assertLidarCaptureSize(width: number, height: number): void {
   }
 }
 
+// Anti-aliasing in a world's post-processing blends the pixels where a code
+// steps to the next one, leaving a colour between two codebook colours that
+// matches neither. Such a pixel is resolved from the codes its decoded
+// neighbours (5 x 5) hold: it takes the nearer end of the best-fitting blend of two of
+// them (or the nearest one), if the pixel lies within the match distance of it.
+// Repeated so thicker seams fill in from both sides.
+// Where a world's grading paints two codes the same colour (a merged codebook
+// group, e.g. two dark green levels crushed to 0), the colour says which group
+// a pixel is in and its neighbours say which member: the one whose code is
+// nearest the median of the decoded neighbours' codes (depth is continuous, and
+// the members of a group are neighbouring levels). These bands can be wide, so
+// this runs until nothing changes.
+const LIDAR_RESOLVE_PASSES = 60;
+const LIDAR_RESOLVE_RADIUS = 2; // neighbours within a 5 x 5 window
+
+/** Codebook levels index per pixel of a code quadrant at (qx, qy), qw x qh; -1 = unreadable. */
+function decodeLidarQuadrant(codebook: LidarCodebook, bias: LidarBias, frame: RgbImage, qx: number, qy: number, qw: number, qh: number): Int32Array {
+  const index = new Int32Array(qw * qh);
+  const colour = new Float32Array(qw * qh * 3); // bias-corrected
+  const merged = new Map<number, readonly number[]>(); // pixel -> merged codebook group
+  for (let y = 0; y < qh; y++) {
+    for (let x = 0; x < qw; x++) {
+      const at = ((qy + y) * frame.width + qx + x) * 3;
+      const b = bias.at(x, y);
+      const i = y * qw + x;
+      for (let c = 0; c < 3; c++) colour[i * 3 + c] = frame.data[at + c]! - b[c]!;
+      const q = (c: number) => Math.min(255, Math.max(0, Math.round(colour[i * 3 + c]!)));
+      index[i] = codebook.matchIndex(q(0), q(1), q(2));
+      if (index[i]! < 0) {
+        const group = codebook.mergedGroup(q(0), q(1), q(2));
+        if (group.length > 1) merged.set(i, group);
+      }
+    }
+  }
+
+  const maxD2 = LIDAR_MAX_MATCH_DISTANCE ** 2;
+  const candidates: number[] = [];
+  const codes: number[] = [];
+  let pending: number[] = [];
+  for (let i = 0; i < index.length; i++) if (index[i]! < 0) pending.push(i);
+  // A pixel can only change once something in its window did: after the first
+  // pass, only pixels near the last pass's resolutions are looked at again.
+  let dirty = new Uint8Array(index.length).fill(1);
+  for (let pass = 0; pass < LIDAR_RESOLVE_PASSES; pass++) {
+    const resolved: Array<[number, number]> = [];
+    for (const i of pending) {
+      if (!dirty[i]) continue;
+      const y = Math.floor(i / qw), x = i - y * qw;
+      candidates.length = 0;
+      for (let dy = -LIDAR_RESOLVE_RADIUS; dy <= LIDAR_RESOLVE_RADIUS; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= qh) continue;
+        for (let dx = -LIDAR_RESOLVE_RADIUS; dx <= LIDAR_RESOLVE_RADIUS; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= qw) continue;
+          const n = index[ny * qw + nx]!;
+          if (n >= 0 && !candidates.includes(n)) candidates.push(n);
+        }
+      }
+      if (!candidates.length) continue;
+      const group = merged.get(i);
+      if (group) {
+        codes.length = 0;
+        for (const n of candidates) codes.push(lidarLevelsToCode(n));
+        codes.sort((a, b) => a - b);
+        const target = codes[codes.length >> 1]!;
+        let pick = group[0]!, pickGap = Infinity;
+        for (const e of group) {
+          const gap = Math.abs(lidarLevelsToCode(e) - target);
+          if (gap < pickGap) { pickGap = gap; pick = e; }
+        }
+        resolved.push([i, pick]);
+        continue;
+      }
+      const pr = colour[i * 3]!, pg = colour[i * 3 + 1]!, pb = colour[i * 3 + 2]!;
+      let best = -1, bestD2 = Infinity;
+      for (let a = 0; a < candidates.length; a++) {
+        const ca = candidates[a]!;
+        const ar = codebook.colour(ca, 0), ag = codebook.colour(ca, 1), ab = codebook.colour(ca, 2);
+        const da = (pr - ar) ** 2 + (pg - ag) ** 2 + (pb - ab) ** 2;
+        if (da < bestD2) { bestD2 = da; best = ca; }
+        for (let k = a + 1; k < candidates.length; k++) {
+          const ck = candidates[k]!;
+          const er = codebook.colour(ck, 0) - ar, eg = codebook.colour(ck, 1) - ag, eb = codebook.colour(ck, 2) - ab;
+          const len2 = er * er + eg * eg + eb * eb;
+          if (len2 === 0) continue;
+          const t = ((pr - ar) * er + (pg - ag) * eg + (pb - ab) * eb) / len2;
+          if (t <= 0 || t >= 1) continue; // the ends are covered by the single-colour test
+          const d = (pr - ar - t * er) ** 2 + (pg - ag - t * eg) ** 2 + (pb - ab - t * eb) ** 2;
+          if (d < bestD2) { bestD2 = d; best = t < 0.5 ? ca : ck; }
+        }
+      }
+      if (bestD2 <= maxD2) resolved.push([i, best]);
+    }
+    if (!resolved.length) break;
+    dirty = new Uint8Array(index.length);
+    for (const [i, value] of resolved) {
+      index[i] = value;
+      const y = Math.floor(i / qw), x = i - y * qw;
+      for (let ny = Math.max(0, y - LIDAR_RESOLVE_RADIUS); ny <= Math.min(qh - 1, y + LIDAR_RESOLVE_RADIUS); ny++) {
+        dirty.fill(1, ny * qw + Math.max(0, x - LIDAR_RESOLVE_RADIUS), ny * qw + Math.min(qw - 1, x + LIDAR_RESOLVE_RADIUS) + 1);
+      }
+    }
+    pending = pending.filter((i) => index[i]! < 0);
+  }
+  return index;
+}
+
 // Decodes one full lidar capture frame (all four quadrants) into RGB, depth and normals.
 export function decodeLidarFrame(frame: RgbImage): LidarFrame {
   const { width } = frame;
@@ -1552,8 +1812,12 @@ export function decodeLidarFrame(frame: RgbImage): LidarFrame {
   const qh = Math.floor(frame.height / 2);
   const logRange = Math.log(LIDAR_DEPTH_MAX_METERS / LIDAR_DEPTH_MIN_METERS);
   const codebook = new LidarCodebook(frame);
+  const depthBias = new LidarBias(codebook, frame, qw, 0, qw, qh);
+  const normalBias = new LidarBias(codebook, frame, qw, qh, qw, qh);
   const px = frame.data;
   let rejected = 0;
+  const depthIndex = decodeLidarQuadrant(codebook, depthBias, frame, qw, 0, qw, qh);
+  const normalIndex = decodeLidarQuadrant(codebook, normalBias, frame, qw, qh, qw, qh);
 
   const rgb = Buffer.alloc(qw * qh * 3);
   const normals = Buffer.alloc(qw * qh * 3);
@@ -1564,17 +1828,16 @@ export function decodeLidarFrame(frame: RgbImage): LidarFrame {
     for (let x = 0; x < qw; x++) {
       const out = (y * qw + x) * 3;
       const rgbAt = (y * width + x) * 3;
-      const depthAt = (y * width + qw + x) * 3;
-      const normalAt = ((qh + y) * width + qw + x) * 3;
       px.copy(rgb, out, rgbAt, rgbAt + 3);
 
       normals.fill(128, out, out + 3);
-      const code = codebook.decode(px, depthAt);
-      if (code < 0) {
+      const index = depthIndex[out / 3]!;
+      if (index < 0) {
         depth[out / 3] = NaN; // unreadable pixel
         rejected++;
         continue;
       }
+      const code = lidarLevelsToCode(index);
       if (code === 0) {
         depth[out / 3] = Infinity;
         continue;
@@ -1583,7 +1846,8 @@ export function decodeLidarFrame(frame: RgbImage): LidarFrame {
       depth[out / 3] = meters;
       peakInverse = Math.max(peakInverse, 1 / meters);
       depthPixels++;
-      const normalCode = codebook.decode(px, normalAt);
+      const normal = normalIndex[out / 3]!;
+      const normalCode = normal < 0 ? -1 : lidarLevelsToCode(normal);
       if (normalCode >= 0 && normalCode !== LIDAR_NORMAL_NONE) lidarNormalBytes(normalCode, normals, out);
     }
   }

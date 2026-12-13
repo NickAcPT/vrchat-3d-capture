@@ -1359,9 +1359,9 @@ const LIDAR_MAX_MATCH_DISTANCE = 8;
 const LIDAR_MATCH_RATIO = 0.6;
 const LIDAR_MIN_CODEBOOK_SPACING = 2;
 
-type RgbImage = { data: Buffer; width: number; height: number };
+export type RgbImage = { data: Buffer; width: number; height: number };
 
-function readRgb24(imagePath: string, width: number, height: number): RgbImage {
+export function readRgb24(imagePath: string, width: number, height: number): RgbImage {
   const data = runOrThrow("ffmpeg", [
     "-hide_banner", "-loglevel", "error",
     "-i", imagePath,
@@ -1373,7 +1373,7 @@ function readRgb24(imagePath: string, width: number, height: number): RgbImage {
   return { data, width, height };
 }
 
-function writeRawImage(outputPath: string, data: Buffer, width: number, height: number, pixFmt: "rgb24" | "gray16be"): void {
+export function writeRawImage(outputPath: string, data: Buffer, width: number, height: number, pixFmt: "rgb24" | "gray16be"): void {
   const rawPath = `${outputPath}.raw.tmp`;
   writeFileSync(rawPath, data);
   try {
@@ -1387,7 +1387,7 @@ function writeRawImage(outputPath: string, data: Buffer, width: number, height: 
   }
 }
 
-function writeNpyFloat32(outputPath: string, data: Float32Array, height: number, width: number): void {
+export function writeNpyFloat32(outputPath: string, data: Float32Array, height: number, width: number): void {
   let header = `{'descr': '<f4', 'fortran_order': False, 'shape': (${height}, ${width}), }`;
   header += " ".repeat((64 - ((10 + header.length + 1) % 64)) % 64) + "\n";
   const preamble = Buffer.alloc(10);
@@ -1519,6 +1519,122 @@ function lidarNormalBytes(code: number, out: Buffer, at: number): void {
   out[at + 2] = Math.round(((z / length + 1) / 2) * 255);
 }
 
+export type LidarFrame = {
+  /** Quadrant size (half the capture). */
+  width: number;
+  height: number;
+  /** RGB quadrant, rgb24. */
+  rgb: Buffer;
+  /** Eye (z) depth in metres per pixel; Infinity = no surface, NaN = unreadable pixel. */
+  depth: Float32Array;
+  /** OpenCV camera-space normals as bytes round((n + 1) / 2 * 255); (128, 128, 128) = none. */
+  normals: Buffer;
+  /** Largest 1 / depth in the frame (0 when there is no surface). */
+  peakInverse: number;
+  depthPixels: number;
+  rejectedPixels: number;
+  ambiguousFraction: number;
+};
+
+export function assertLidarCaptureSize(width: number, height: number): void {
+  const qw = Math.floor(width / 2);
+  const qh = Math.floor(height / 2);
+  if (qw < LIDAR_MIN_WIDTH || qh < LIDAR_MIN_HEIGHT) {
+    throw new Error(`Lidar capture ${width}x${height} is too small; each quadrant needs at least ${LIDAR_MIN_WIDTH}x${LIDAR_MIN_HEIGHT}.`);
+  }
+}
+
+// Decodes one full lidar capture frame (all four quadrants) into RGB, depth and normals.
+export function decodeLidarFrame(frame: RgbImage): LidarFrame {
+  const { width } = frame;
+  assertLidarCaptureSize(frame.width, frame.height);
+  const qw = Math.floor(frame.width / 2);
+  const qh = Math.floor(frame.height / 2);
+  const logRange = Math.log(LIDAR_DEPTH_MAX_METERS / LIDAR_DEPTH_MIN_METERS);
+  const codebook = new LidarCodebook(frame);
+  const px = frame.data;
+  let rejected = 0;
+
+  const rgb = Buffer.alloc(qw * qh * 3);
+  const normals = Buffer.alloc(qw * qh * 3);
+  const depth = new Float32Array(qw * qh);
+  let peakInverse = 0;
+  let depthPixels = 0;
+  for (let y = 0; y < qh; y++) {
+    for (let x = 0; x < qw; x++) {
+      const out = (y * qw + x) * 3;
+      const rgbAt = (y * width + x) * 3;
+      const depthAt = (y * width + qw + x) * 3;
+      const normalAt = ((qh + y) * width + qw + x) * 3;
+      px.copy(rgb, out, rgbAt, rgbAt + 3);
+
+      normals.fill(128, out, out + 3);
+      const code = codebook.decode(px, depthAt);
+      if (code < 0) {
+        depth[out / 3] = NaN; // unreadable pixel
+        rejected++;
+        continue;
+      }
+      if (code === 0) {
+        depth[out / 3] = Infinity;
+        continue;
+      }
+      const meters = LIDAR_DEPTH_MIN_METERS * Math.exp(((code - 1) / LIDAR_DEPTH_CODE_SPAN) * logRange);
+      depth[out / 3] = meters;
+      peakInverse = Math.max(peakInverse, 1 / meters);
+      depthPixels++;
+      const normalCode = codebook.decode(px, normalAt);
+      if (normalCode >= 0 && normalCode !== LIDAR_NORMAL_NONE) lidarNormalBytes(normalCode, normals, out);
+    }
+  }
+  return {
+    width: qw,
+    height: qh,
+    rgb,
+    depth,
+    normals,
+    peakInverse,
+    depthPixels,
+    rejectedPixels: rejected,
+    ambiguousFraction: codebook.ambiguousFraction,
+  };
+}
+
+export type LidarScaleEntry = { png16_inverse_scale: number; depth_fraction: number };
+export const LIDAR_SCALES_NOTE =
+  "depths/<name>.png value v -> metres = 1 / (v / 65535 * png16_inverse_scale), 0 = no surface or unreadable; depth_m/*.npy is metres, inf = no surface, NaN = unreadable pixel";
+
+// Writes a decoded frame as imagePath (RGB) plus depths/<name>.png, depth_m/<name>.npy
+// and normals/<name>.png under outputRoot. Returns its scales.json entry.
+export function writeLidarFrameOutputs(outputRoot: string, imagePath: string, frame: LidarFrame): LidarScaleEntry {
+  const name = parse(imagePath).name;
+  const { width: qw, height: qh, depth } = frame;
+  const depthPngDir = join(outputRoot, "depths");
+  const depthMetersDir = join(outputRoot, "depth_m");
+  const normalsDir = join(outputRoot, "normals");
+  for (const dir of [dirname(imagePath), depthPngDir, depthMetersDir, normalsDir]) mkdirSync(dir, { recursive: true });
+
+  // LichtFeld format (same as depthpro2-run): 16-bit inverse depth scaled
+  // per image, 0 = infinitely far.
+  const inverseScale = frame.peakInverse > 0 ? frame.peakInverse : 1;
+  const inverse16 = Buffer.alloc(qw * qh * 2);
+  for (let i = 0; i < depth.length; i++) {
+    const meters = depth[i]!;
+    inverse16.writeUInt16BE(Number.isFinite(meters) ? Math.round((1 / meters / inverseScale) * 65535) : 0, i * 2);
+  }
+
+  writeRawImage(imagePath, frame.rgb, qw, qh, "rgb24");
+  writeRawImage(join(depthPngDir, `${name}.png`), inverse16, qw, qh, "gray16be");
+  writeRawImage(join(normalsDir, `${name}.png`), frame.normals, qw, qh, "rgb24");
+  writeNpyFloat32(join(depthMetersDir, `${name}.npy`), depth, qh, qw);
+  return { png16_inverse_scale: inverseScale, depth_fraction: frame.depthPixels / depth.length };
+}
+
+// Strip intrinsics are for the full render; the quadrants are half size.
+export function lidarQuadrantIntrinsics(k: FrameMetadata["photoIntrinsics"]): FrameMetadata["photoIntrinsics"] {
+  return { fx: k.fx / 2, fy: Math.abs(k.fy) / 2, cx: k.cx / 2, cy: k.cy / 2 };
+}
+
 // Splits every lidar capture frame into images/ (RGB quadrant), depths/,
 // depth_m/ and normals/, and rescales the intrinsics to the quadrant size.
 // Returns the quadrant size.
@@ -1529,89 +1645,30 @@ function exportLidarQuadrants(
   width: number,
   height: number
 ): { width: number; height: number } {
-  const qw = Math.floor(width / 2);
-  const qh = Math.floor(height / 2);
-  if (qw < LIDAR_MIN_WIDTH || qh < LIDAR_MIN_HEIGHT) {
-    throw new Error(`Lidar capture ${width}x${height} is too small; each quadrant needs at least ${LIDAR_MIN_WIDTH}x${LIDAR_MIN_HEIGHT}.`);
-  }
+  assertLidarCaptureSize(width, height);
   const depthPngDir = join(outputRoot, "depths");
   const depthMetersDir = join(outputRoot, "depth_m");
   const normalsDir = join(outputRoot, "normals");
-  for (const dir of [depthPngDir, depthMetersDir, normalsDir]) mkdirSync(dir, { recursive: true });
+  mkdirSync(depthMetersDir, { recursive: true });
 
-  const logRange = Math.log(LIDAR_DEPTH_MAX_METERS / LIDAR_DEPTH_MIN_METERS);
-  const scales: Record<string, { png16_inverse_scale: number; depth_fraction: number }> = {};
+  const scales: Record<string, LidarScaleEntry> = {};
   let worstAmbiguousFraction = 0;
   let worstRejectedFraction = 0;
 
   frameSet.framePaths.forEach((framePath, frameIndex) => {
     const imagePath = frameSet.imagePaths[frameIndex] as string;
-    const name = parse(imagePath).name;
-    const frame = readRgb24(framePath, width, height);
-    const codebook = new LidarCodebook(frame);
-    worstAmbiguousFraction = Math.max(worstAmbiguousFraction, codebook.ambiguousFraction);
-    const px = frame.data;
-    let rejected = 0;
-
-    const rgb = Buffer.alloc(qw * qh * 3);
-    const normals = Buffer.alloc(qw * qh * 3);
-    const depth = new Float32Array(qw * qh);
-    let peakInverse = 0;
-    let depthPixels = 0;
-    for (let y = 0; y < qh; y++) {
-      for (let x = 0; x < qw; x++) {
-        const out = (y * qw + x) * 3;
-        const rgbAt = (y * width + x) * 3;
-        const depthAt = (y * width + qw + x) * 3;
-        const normalAt = ((qh + y) * width + qw + x) * 3;
-        px.copy(rgb, out, rgbAt, rgbAt + 3);
-
-        normals.fill(128, out, out + 3);
-        const code = codebook.decode(px, depthAt);
-        if (code < 0) {
-          depth[out / 3] = NaN; // unreadable pixel
-          rejected++;
-          continue;
-        }
-        if (code === 0) {
-          depth[out / 3] = Infinity;
-          continue;
-        }
-        const meters = LIDAR_DEPTH_MIN_METERS * Math.exp(((code - 1) / LIDAR_DEPTH_CODE_SPAN) * logRange);
-        depth[out / 3] = meters;
-        peakInverse = Math.max(peakInverse, 1 / meters);
-        depthPixels++;
-        const normalCode = codebook.decode(px, normalAt);
-        if (normalCode >= 0 && normalCode !== LIDAR_NORMAL_NONE) lidarNormalBytes(normalCode, normals, out);
-      }
-    }
-    worstRejectedFraction = Math.max(worstRejectedFraction, rejected / depth.length);
-
-    // LichtFeld format (same as depthpro2-run): 16-bit inverse depth scaled
-    // per image, 0 = infinitely far.
-    const inverseScale = peakInverse > 0 ? peakInverse : 1;
-    const inverse16 = Buffer.alloc(qw * qh * 2);
-    for (let i = 0; i < depth.length; i++) {
-      const meters = depth[i]!;
-      inverse16.writeUInt16BE(Number.isFinite(meters) ? Math.round((1 / meters / inverseScale) * 65535) : 0, i * 2);
-    }
-
-    writeRawImage(imagePath, rgb, qw, qh, "rgb24");
-    writeRawImage(join(depthPngDir, `${name}.png`), inverse16, qw, qh, "gray16be");
-    writeRawImage(join(normalsDir, `${name}.png`), normals, qw, qh, "rgb24");
-    writeNpyFloat32(join(depthMetersDir, `${name}.npy`), depth, qh, qw);
-    scales[`${name}.png`] = { png16_inverse_scale: inverseScale, depth_fraction: depthPixels / depth.length };
+    const decoded = decodeLidarFrame(readRgb24(framePath, width, height));
+    worstAmbiguousFraction = Math.max(worstAmbiguousFraction, decoded.ambiguousFraction);
+    worstRejectedFraction = Math.max(worstRejectedFraction, decoded.rejectedPixels / decoded.depth.length);
+    scales[`${parse(imagePath).name}.png`] = writeLidarFrameOutputs(outputRoot, imagePath, decoded);
 
     const meta = metadataByFrame[frameIndex];
-    if (meta) {
-      const k = meta.photoIntrinsics;
-      meta.photoIntrinsics = { fx: k.fx / 2, fy: Math.abs(k.fy) / 2, cx: k.cx / 2, cy: k.cy / 2 };
-    }
+    if (meta) meta.photoIntrinsics = lidarQuadrantIntrinsics(meta.photoIntrinsics);
   });
 
   writeFileSync(
     join(depthMetersDir, "scales.json"),
-    JSON.stringify({ note: "depths/<name>.png value v -> metres = 1 / (v / 65535 * png16_inverse_scale), 0 = no surface or unreadable; depth_m/*.npy is metres, inf = no surface, NaN = unreadable pixel", frames: scales }, null, 2),
+    JSON.stringify({ note: LIDAR_SCALES_NOTE, frames: scales }, null, 2),
     "utf8"
   );
   if (worstAmbiguousFraction > 0) {
@@ -1628,7 +1685,7 @@ function exportLidarQuadrants(
     );
   }
   console.log(`Wrote RGB quadrants to ${frameSet.framesDir}, depth to ${depthPngDir} and ${depthMetersDir}, normals to ${normalsDir}`);
-  return { width: qw, height: qh };
+  return { width: Math.floor(width / 2), height: Math.floor(height / 2) };
 }
 
 function main(): void {

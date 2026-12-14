@@ -1,12 +1,12 @@
 import index from "../ui/index.html";
 import { API_BASE_URL, getPose } from "./api.ts";
-import { PORT_FLAG } from "./args.ts";
+import { PORT_FLAG, scansRoot } from "./args.ts";
 import { Scanner, type ScanEvent } from "./jobs.ts";
 import { previewBuffer } from "./pointcloud.ts";
 import { DEFAULT_EXPLORE_SETTINGS, EXPLORE_STRATEGIES, zoneRotation, type Zone } from "./explore.ts";
 import { DEFAULT_OUTPUT_SETTINGS, DEPTH_FORMATS, IMAGE_FORMATS, ORIGIN_MODES } from "./outputs.ts";
 import { DEFAULT_SKYBOX_SETTINGS } from "./skybox.ts";
-import { defaultSettings, listProjects, normalizeBrackets, Project, SCANS_ROOT, type ProjectSettings } from "./project.ts";
+import { defaultSettings, listProjects, normalizeBrackets, Project, type ProjectSettings } from "./project.ts";
 
 const PORT = Number(PORT_FLAG ?? process.env.PORT ?? 3210);
 const REBUILD_SETTINGS = /^cloud\.|^explore\.(cellSize|rayStride|maxRayLength|viewDistance)$/;
@@ -124,7 +124,7 @@ const server = Bun.serve({
       } catch (error) {
         apiError = error instanceof Error ? error.message : String(error);
       }
-      return Response.json({ job: scanner.job, api: API_BASE_URL, apiError, pose, scansRoot: SCANS_ROOT });
+      return Response.json({ job: scanner.job, api: API_BASE_URL, apiError, pose, scansRoot: scansRoot() });
     },
 
     "/api/projects": {
@@ -339,4 +339,4 @@ const server = Bun.serve({
   },
 });
 
-console.log(`world-scan UI: http://localhost:${server.port}  (scans in ${SCANS_ROOT}, camera API ${API_BASE_URL})`);
+console.log(`world-scan UI: http://localhost:${server.port}  (scans in ${scansRoot()}, camera API ${API_BASE_URL})`);

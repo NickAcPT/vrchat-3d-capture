@@ -1,7 +1,7 @@
 # world-scan
 
 3D scans of VRChat worlds using the Camera Data HUD's **Lidar Mode**. Each project
-is a normal COLMAP workspace in `C:\AI\GaussianSplats\<slug>`, laid out like
+is a normal COLMAP workspace in `<scans folder>\<slug>`, laid out like
 `extract-frames-to-colmap.ts --lidar` output, plus a point cloud built from the
 captured depth and normals.
 
@@ -16,6 +16,10 @@ bun start            # http://localhost:3210
 Needs the User Camera Pose API on http://localhost:3000 (`USERCAMERA_API` to
 change), ffmpeg on PATH, and the avatar with the Camera Data HUD loaded.
 Flags: `--port <n>`, `--root <dir>` (or `PORT`, `WORLD_SCAN_ROOT`).
+
+The scans folder is `--root`, else `WORLD_SCAN_ROOT`, else `world-scan\world-scans`.
+To set it once, copy `.env.example` to `.env` (git-ignored) and set
+`WORLD_SCAN_ROOT` there; Bun reads `.env` when run from this folder.
 
 ## What it does
 
@@ -146,7 +150,7 @@ decode worker in memory, so no PNG is encoded by the API or decoded by ffmpeg pe
 PNGs are only written for *Keep raw* (`raw/`) and for rejected frames (`raw/rejected/`),
 in the worker. This needs a User Camera Pose API with `format=pam`.
 
-## Output (`C:\AI\GaussianSplats\<slug>`)
+## Output (`<scans folder>\<slug>`)
 
 | Path | Contents |
 |---|---|

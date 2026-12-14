@@ -14,7 +14,7 @@ import {
   type RgbImage,
 } from "../../extract-frames-to-colmap.ts";
 import type { UserCameraPose } from "./api.ts";
-import { ROOT_FLAG } from "./args.ts";
+import { scansRoot } from "./args.ts";
 import { decodePool } from "./decode-pool.ts";
 import { DEFAULT_EXPLORE_SETTINGS, SpaceMap, zoneRotation, type ExploreSettings, type Zone } from "./explore.ts";
 import { DEG, length, rotate, sub, unityForward, type Quat, type Vec3 } from "./geometry.ts";
@@ -31,7 +31,6 @@ import {
   type Intrinsics,
 } from "./pointcloud.ts";
 
-export const SCANS_ROOT = ROOT_FLAG ?? process.env.WORLD_SCAN_ROOT ?? "C:\\AI\\GaussianSplats";
 const STATE_FILE = "world-scan.json";
 const STATE_DIR = ".world-scan";
 
@@ -166,11 +165,12 @@ export function defaultSettings(): ProjectSettings {
 }
 
 export function listProjects(): Array<Pick<ProjectState, "name" | "slug" | "createdAt"> & { stations: number; captures: number }> {
-  if (!existsSync(SCANS_ROOT)) return [];
+  const root = scansRoot();
+  if (!existsSync(root)) return [];
   const out = [];
-  for (const entry of readdirSync(SCANS_ROOT, { withFileTypes: true })) {
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const file = join(SCANS_ROOT, entry.name, STATE_FILE);
+    const file = join(root, entry.name, STATE_FILE);
     if (!existsSync(file)) continue;
     try {
       const state = JSON.parse(readFileSync(file, "utf8")) as ProjectState;
@@ -246,7 +246,7 @@ export class Project {
   static create(name: string, slugInput?: string): Project {
     const slug = slugify(slugInput || name);
     if (!slug) throw new Error("Project name needs at least one letter or digit");
-    const root = join(SCANS_ROOT, slug);
+    const root = join(scansRoot(), slug);
     if (existsSync(root) && readdirSync(root).length > 0) {
       throw new Error(`${root} already exists and is not empty; pick another name`);
     }
@@ -266,7 +266,7 @@ export class Project {
   }
 
   static open(slug: string): Project {
-    const root = join(SCANS_ROOT, slug);
+    const root = join(scansRoot(), slug);
     const file = join(root, STATE_FILE);
     if (!existsSync(file)) throw new Error(`No world-scan project at ${root}`);
     const state = JSON.parse(readFileSync(file, "utf8")) as ProjectState;

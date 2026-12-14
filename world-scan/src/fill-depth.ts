@@ -23,6 +23,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scansRoot } from "./args.ts";
 import { linearDepth16, readDepthMeters } from "./outputs.ts";
 import { LIDAR_DEPTH_MAX_METERS, LIDAR_DEPTH_MIN_METERS, writeNpyFloat32 } from "../../extract-frames-to-colmap.ts";
 
@@ -334,7 +335,7 @@ async function main(): Promise<void> {
     console.error("Usage: bun src/fill-depth.ts <slug> [--root <dir>] [--max-gap 96] [--passes 1] [--bad-levels 28,29,30,31] [--only 12,13] [--limit 20]");
     process.exit(1);
   }
-  const root = join(flag("root") ?? process.env.WORLD_SCAN_ROOT ?? "C:\\AI\\GaussianSplats", slug);
+  const root = join(scansRoot(flag("root")), slug);
   const state = JSON.parse(readFileSync(join(root, "world-scan.json"), "utf8")) as { captures: Capture[] };
   const only = flag("only")?.split(",").map(Number);
   let captures = only ? state.captures.filter((c) => only.includes(c.id)) : state.captures;

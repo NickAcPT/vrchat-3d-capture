@@ -53,7 +53,12 @@ Shader "NickAc/CameraDataHUD"
 
     SubShader
     {
-        Tags { "Queue"="Overlay+1" "RenderType"="Transparent" "IgnoreProjector"="True" "DisableBatching"="True" }
+        // Queue 5000 (Unity's maximum): world UI (menus, overlays) often renders
+        // in late Overlay queues with ZTest Always. Anything drawn after this pass
+        // lands on top of the encoded image at its full-screen position, e.g.
+        // across the depth / normal quadrants in lidar mode, and is missing from
+        // the RGB grab. At the maximum queue the grab also includes that UI.
+        Tags { "Queue"="Overlay+1000" "RenderType"="Transparent" "IgnoreProjector"="True" "DisableBatching"="True" }
         ZTest  Always
         ZWrite Off
         Blend  SrcAlpha OneMinusSrcAlpha

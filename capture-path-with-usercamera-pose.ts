@@ -273,6 +273,67 @@ export async function capturePose(pose: UserCameraPose): Promise<Blob> {
 }
 
 
+export type BulkFrame = { index: number; contentType: string; image: Uint8Array; waitMs: number; encodeMs: number };
+
+/**
+ * Captures every pose in one request to /usercamera/capture/bulk and yields the frames in
+ * order as they arrive. The API encodes each frame while the camera is already moving to the
+ * next pose, so this is faster than one /usercamera/capture per pose. `format` "pam" gives
+ * uncompressed images. Breaking out of the loop stops the capture.
+ */
+export async function* captureBulk(poses: readonly UserCameraPose[], format: "png" | "pam" = "png"): AsyncGenerator<BulkFrame> {
+  const response = await fetch(`${API_BASE_URL}/usercamera/capture/bulk?format=${format}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(poses),
+  });
+  if (!response.ok) {
+    throw new Error(`Bulk capture failed (${response.status} ${response.statusText}): ${await response.text()}`);
+  }
+  const reader = response.body!.getReader();
+  const chunks: Uint8Array[] = [];
+  let buffered = 0;
+  // Exactly n bytes, copying each chunk once; null at a clean end of the stream.
+  const take = async (n: number): Promise<Uint8Array | null> => {
+    while (buffered < n) {
+      const { value, done } = await reader.read();
+      if (done) {
+        if (buffered === 0) return null;
+        throw new Error("Bulk capture stream ended in the middle of a frame");
+      }
+      chunks.push(value);
+      buffered += value.length;
+    }
+    const out = new Uint8Array(n);
+    for (let filled = 0; filled < n; ) {
+      const chunk = chunks[0]!;
+      const used = Math.min(chunk.length, n - filled);
+      out.set(chunk.subarray(0, used), filled);
+      filled += used;
+      if (used === chunk.length) chunks.shift();
+      else chunks[0] = chunk.subarray(used);
+    }
+    buffered -= n;
+    return out;
+  };
+  try {
+    let expected = 0;
+    for (;;) {
+      const prefix = await take(4);
+      if (!prefix) break;
+      const headerBytes = await take(new DataView(prefix.buffer).getUint32(0, true));
+      const header = JSON.parse(new TextDecoder().decode(headerBytes!)) as Omit<BulkFrame, "image"> & { length: number; error?: string };
+      if (header.error !== undefined) throw new Error(`Bulk capture failed at pose ${header.index}: ${header.error}`);
+      const image = (await take(header.length))!;
+      expected++;
+      yield { index: header.index, contentType: header.contentType, image, waitMs: header.waitMs, encodeMs: header.encodeMs };
+    }
+    if (expected !== poses.length) throw new Error(`Bulk capture ended after ${expected} of ${poses.length} poses`);
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 export async function captureCalibration(): Promise<FrameMetadata['photoIntrinsics']> {
   
   const capture = await capturePose(await getCurrentPose());
@@ -447,14 +508,25 @@ export async function capturePathToColmap(
   await setCurrentPose(toUserCameraPose(path[0]!)); // Set the initial pose before the loop to get the camera in the right spot
   await Bun.sleep(HUD_CAPTURE_DELAY_MILLISECONDS * 2);
   try {
-    for (const [pathIndex, point] of path.entries()) {
-      const decision = beforePose === undefined ? "capture" : await beforePose(pathIndex, point);
-      if (decision === "stop") break;
-      if (decision === "skip") continue;
-      const filename = frameFilename(capturedPath.length);
-      await Bun.write(join(imagesDirectory, filename), await capturePose(toUserCameraPose(point)));
-      capturedPath.push(point);
-      console.log(`[frame ${pathIndex + 1}/${path.length}] ${filename}`);
+    if (beforePose === undefined) {
+      // Every pose is known up front: one bulk request, so each PNG is encoded while the
+      // camera moves on to the next pose.
+      for await (const frame of captureBulk(path.map(toUserCameraPose))) {
+        const filename = frameFilename(capturedPath.length);
+        await Bun.write(join(imagesDirectory, filename), frame.image);
+        capturedPath.push(path[frame.index]!);
+        console.log(`[frame ${frame.index + 1}/${path.length}] ${filename}`);
+      }
+    } else {
+      for (const [pathIndex, point] of path.entries()) {
+        const decision = await beforePose(pathIndex, point);
+        if (decision === "stop") break;
+        if (decision === "skip") continue;
+        const filename = frameFilename(capturedPath.length);
+        await Bun.write(join(imagesDirectory, filename), await capturePose(toUserCameraPose(point)));
+        capturedPath.push(point);
+        console.log(`[frame ${pathIndex + 1}/${path.length}] ${filename}`);
+      }
     }
   } finally {
     await setCurrentPose(restorePose);

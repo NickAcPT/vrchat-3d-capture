@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>World Scan</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <aside id="panel">
+      <header>
+        <h1>World Scan</h1>
+        <div id="api-status" class="pill">API…</div>
+      </header>
+
+      <section>
+        <h2>Project</h2>
+        <div class="row">
+          <select id="project-select"><option value="">No project</option></select>
+        </div>
+        <form id="create-form" class="row">
+          <input id="new-name" placeholder="New project name" autocomplete="off" />
+          <button type="submit">Create</button>
+        </form>
+        <p id="project-path" class="muted"></p>
+        <dl id="project-stats" class="stats"></dl>
+      </section>
+
+      <section>
+        <h2>Capture</h2>
+        <p class="muted">Move the VRChat camera where you want it, then:</p>
+        <div class="buttons">
+          <button id="btn-360" class="primary" disabled>360° here</button>
+          <button id="btn-single" disabled>Single photo</button>
+          <button id="btn-skybox" disabled title="Shoots the sky from far away (Settings → Skybox) and stitches skybox-equirectangular.png">Skybox</button>
+        </div>
+        <div class="buttons">
+          <button id="btn-explore" disabled title="Picks and captures new stations on its own">Explore <span class="tag">experimental</span></button>
+          <button id="btn-stop" class="danger" disabled>Stop</button>
+        </div>
+        <div id="job" class="job hidden">
+          <div id="job-label"></div>
+          <progress id="job-progress" max="1" value="0"></progress>
+        </div>
+      </section>
+
+      <section>
+        <details id="zones-details">
+          <summary>Explore zones <span id="zones-count" class="muted"></span></summary>
+          <p class="muted">Boxes for Explore. With any "only explore here" box, stations go only inside those boxes. "Keep out" boxes act like walls: no stations, paths or views through them. Saved as you edit.</p>
+          <div class="buttons">
+            <button id="btn-zone-include" disabled>+ Explore here</button>
+            <button id="btn-zone-exclude" disabled>+ Keep out</button>
+          </div>
+          <div id="zones"></div>
+        </details>
+      </section>
+
+      <section>
+        <details id="shots-details">
+          <summary>Shots <span id="shots-count" class="muted"></span></summary>
+          <div class="buttons shots-toolbar">
+            <button id="btn-select-all" disabled>Select all</button>
+            <button id="btn-select-none" disabled>Clear</button>
+          </div>
+          <div class="buttons">
+            <button id="btn-delete-selected" class="danger" disabled>Delete selected</button>
+            <button id="btn-delete-all" class="danger" disabled>Delete all</button>
+          </div>
+          <div id="shots"></div>
+        </details>
+      </section>
+
+      <section>
+        <details>
+          <summary>Settings</summary>
+          <p class="muted">Each change is saved as soon as you leave the field.</p>
+          <form id="settings-form" class="settings" onsubmit="return false"></form>
+          <p id="settings-status" class="muted"></p>
+          <div class="buttons">
+            <button id="btn-reset-settings" disabled>Reset to defaults</button>
+            <button id="btn-rebuild" disabled title="Rebuild the point cloud from the saved captures">Rebuild cloud</button>
+          </div>
+        </details>
+      </section>
+
+      <section class="log-section">
+        <h2>Log</h2>
+        <ol id="log"></ol>
+      </section>
+    </aside>
+
+    <main id="viewer">
+      <div id="gizmo-bar" class="gizmo-bar hidden">
+        <button id="gizmo-move" title="Show the move arrows (W)">Move <kbd>W</kbd></button>
+        <button id="gizmo-rotate" title="Show the rotation rings, one per axis (E)">Rotate <kbd>E</kbd></button>
+        <button id="gizmo-resize" title="Hide the arrows / rings, leaving only the face handles (R)">Resize <kbd>R</kbd></button>
+        <button id="gizmo-space" title="Arrows and rings along the box's own axes (Local) or the world's (X)">Local <kbd>X</kbd></button>
+        <button id="gizmo-done" title="Deselect (Esc)">Done <kbd>Esc</kbd></button>
+        <span id="gizmo-dims" class="gizmo-dims"></span>
+        <span class="gizmo-hint muted">Drag a face's square to resize it · Shift: both sides · Ctrl: snap</span>
+      </div>
+      <button id="camera-tag" class="hidden" type="button" title="Where the VRChat camera is. Click (or C) to orbit around it"><span class="arrow">&#10148;</span><span class="text">Camera</span></button>
+      <div id="floor-bar" class="view-tools">
+        <button id="camera-find" disabled title="Orbit around the VRChat camera (C)">Go to camera <kbd>C</kbd></button>
+        <span id="floor-label" class="muted"></span>
+        <button id="floor-pick" disabled title="Then click a point on the floor: it becomes Y 0 of the COLMAP output (and the grid)">Set floor</button>
+        <button id="floor-clear" class="hidden" title="Back to the COLMAP origin setting's own Y 0">Clear floor</button>
+      </div>
+      <div id="station-bar" class="gizmo-bar hidden">
+        <span id="station-label"></span>
+        <button id="station-delete" class="danger" title="Delete this station and its shots (Del)">Delete <kbd>Del</kbd></button>
+        <button id="station-done" title="Deselect (Esc)">Done <kbd>Esc</kbd></button>
+      </div>
+      <div id="viewer-help" class="muted">Drag to orbit · right-drag to pan · scroll to zoom · F to frame the cloud · C to go to the camera · click a station to delete it, or a zone box to move / turn / resize it</div>
+    </main>
+
+    <script type="module" src="./app.ts"></script>
+  </body>
+</html>

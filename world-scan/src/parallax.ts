@@ -1,0 +1,481 @@
+// EXPERIMENTAL "parallax" Explore: plans every shot on its own instead of
+// shooting full 360s at stations.
+//
+// 3DGS needs each surface seen from many directions with real baseline
+// between the cameras. A 360 spends most of its shots on views that add
+// little parallax: every shot shares one optical centre (give or take the
+// parallax offset), and half of them look at things already well covered. So
+// this treats the camera as a free-flying sensor (it is teleported, so moving
+// costs nothing) and does a greedy "next best view" search:
+//
+//  1. Candidate spots are sampled at random from reachable space (see
+//     reachableSpace: seen-free space connected to where the camera has
+//     been, over a seen floor), anywhere in it rather than next to existing
+//     stations, then lifted to each of viewHeights above that floor, clamped
+//     below the ceiling. Every candidate is clear of surfaces and keep-out zones.
+//  2. From each spot, rays in ~800 directions are cast through the space
+//     map. A ray is worth:
+//       - 1 per unknown cell it passes (finding new space), and
+//       - newAngleWeight for the nearby surface cell it hits, if that cell has
+//         never been seen from this ray's direction bin (26 bins, ~45° apart,
+//         including above / below). Cells already seen from targetViews
+//         directions count a third; nearer surfaces count more (more pixels).
+//  3. Each spot's best direction is the camera orientation (from a fixed set
+//     of pitches and yaws) whose frustum, from the real FOV, holds the most
+//     ray value.
+//  4. Shots are picked greedily: after each pick, the cells and direction bins
+//     it would see are marked as covered in an overlay, and the next pick is
+//     re-scored against that (lazy greedy: a candidate's score only goes down,
+//     so only the top of the list needs re-scoring). A spot can be picked
+//     again for another direction, but re-seeing a surface from the same bin
+//     is worth nothing, so picks spread out in position and height.
+//
+// A round's shots are taken, integrated into the space map, and the next
+// round is planned from the updated map.
+
+import { cellFromKey, cellKey, cellOf, DEG, length, sub, unityForward, type Vec3 } from "./geometry.ts";
+import { directionBin, hasClearance, ZoneRules, type ExploreSettings, type SpaceMap, type Zone } from "./explore.ts";
+
+export type PlannedView = {
+  position: Vec3;
+  /** Unity pitch (+ = down) and yaw, degrees. */
+  pitch: number;
+  yaw: number;
+  gain: number;
+  /** Unknown cells in view. */
+  unknown: number;
+  /** Nearby surface cells seen from a new direction. */
+  newAngles: number;
+};
+
+export type ViewPlanSettings = Pick<
+  ExploreSettings,
+  | "maxRayLength"
+  | "viewDistance"
+  | "newAngleWeight"
+  | "clearance"
+  | "maxRadius"
+  | "viewHeights"
+  | "shotsPerRound"
+  | "minShotGain"
+  | "targetViews"
+  | "candidates"
+>;
+
+/** Full field of view of the stored images, radians. */
+export type Fov = { hfov: number; vfov: number };
+
+/** A view that failed (e.g. no HUD in the frame): the same spot and direction isn't planned again. */
+export type AvoidView = { position: Vec3; pitch: number; yaw: number };
+
+export type PlanStats = { reachable: number; sampled: number; candidates: number; bestGain: number; ms: number };
+
+const RAY_COUNT = 800;
+/** Camera pitches tried (Unity: + = looking down). Straight up / down are left to the floor / ceiling-facing tilts. */
+const PITCHES = [-70, -45, -20, 0, 20, 45, 70];
+/** Yaw steps at the horizon; fewer towards the poles. */
+const YAWS_AT_HORIZON = 16;
+/** Only rays this far inside the frustum count (the image edges are often cut by the HUD / grazing). */
+const FRUSTUM_MARGIN = 0.9;
+/** Weight of a new direction on a surface already seen from targetViews directions. */
+const SATURATED_WEIGHT = 0.35;
+/**
+ * Unknown space only counts for this far along a ray (metres): beyond that it
+ * is as likely to be behind a surface that hasn't been seen yet (or a wall
+ * seen only in patches, with the void outside it) as to be visible.
+ */
+const UNKNOWN_RUN = 1.0;
+/** A failed view blocks directions within this angle from spots within AVOID_RADIUS. */
+const AVOID_COS = Math.cos(35 * DEG);
+const AVOID_RADIUS = 0.75;
+
+const RAYS: Vec3[] = (() => {
+  // Fibonacci sphere: near-uniform directions.
+  const out: Vec3[] = [];
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < RAY_COUNT; i++) {
+    const y = 1 - (2 * (i + 0.5)) / RAY_COUNT;
+    const r = Math.sqrt(1 - y * y);
+    const a = i * golden;
+    out.push({ x: Math.cos(a) * r, y, z: Math.sin(a) * r });
+  }
+  return out;
+})();
+
+type Orientation = { pitch: number; yaw: number; forward: Vec3; rays: Uint16Array };
+
+const orientationCache = new Map<string, Orientation[]>();
+
+/** Camera orientations, each with the RAYS inside its frustum. */
+export function orientations(fov: Fov): Orientation[] {
+  const cacheKey = `${fov.hfov.toFixed(4)},${fov.vfov.toFixed(4)}`;
+  const cached = orientationCache.get(cacheKey);
+  if (cached) return cached;
+  const tanX = Math.tan(fov.hfov / 2) * FRUSTUM_MARGIN;
+  const tanY = Math.tan(fov.vfov / 2) * FRUSTUM_MARGIN;
+  const out: Orientation[] = [];
+  for (const pitch of PITCHES) {
+    const count = Math.max(4, Math.round(YAWS_AT_HORIZON * Math.cos(pitch * DEG)));
+    const stagger = (PITCHES.indexOf(pitch) % 2) * (180 / count);
+    for (let i = 0; i < count; i++) {
+      const yaw = (stagger + (i * 360) / count) % 360;
+      const f = unityForward(pitch, yaw);
+      const right = { x: Math.cos(yaw * DEG), y: 0, z: -Math.sin(yaw * DEG) };
+      const up = { x: f.y * right.z - f.z * right.y, y: f.z * right.x - f.x * right.z, z: f.x * right.y - f.y * right.x };
+      const rays: number[] = [];
+      RAYS.forEach((d, idx) => {
+        const z = d.x * f.x + d.y * f.y + d.z * f.z;
+        if (z <= 0) return;
+        const x = d.x * right.x + d.y * right.y + d.z * right.z;
+        const y = d.x * up.x + d.y * up.y + d.z * up.z;
+        if (Math.abs(x / z) <= tanX && Math.abs(y / z) <= tanY) rays.push(idx);
+      });
+      out.push({ pitch, yaw, forward: f, rays: Uint16Array.from(rays) });
+    }
+  }
+  orientationCache.set(cacheKey, out);
+  return out;
+}
+
+/** What the views picked so far this round would see. */
+class Overlay {
+  /** Unknown cells already in view of a picked shot. */
+  readonly unknown = new Set<number>();
+  /** Surface cell -> direction bins picked shots see it from. */
+  readonly bins = new Map<number, number>();
+  version = 0;
+}
+
+function popcount(v: number): number {
+  let n = 0;
+  for (; v; v &= v - 1) n++;
+  return n;
+}
+
+type RayScores = { value: Float32Array; unknown: Uint16Array; newAngles: Uint16Array };
+
+/**
+ * Traces every ray from `p` and scores it. With `commit`, instead adds what
+ * the rays in `commit` see to the overlay.
+ */
+function traceRays(
+  map: SpaceMap,
+  p: Vec3,
+  settings: ViewPlanSettings,
+  zones: ZoneRules,
+  overlay: Overlay,
+  commit?: Uint16Array,
+): RayScores {
+  const step = map.cellSize * 0.75;
+  const value = new Float32Array(RAY_COUNT);
+  const unknown = new Uint16Array(RAY_COUNT);
+  const newAngles = new Uint16Array(RAY_COUNT);
+  // Each cell counts once per spot, for the first ray that reaches it.
+  const seen = new Set<number>();
+  const targetViews = Math.max(1, settings.targetViews);
+  const rayIndices = commit ?? RAYS.keys();
+  for (const i of rayIndices) {
+    const d = RAYS[i]!;
+    let unknownStart = -1;
+    for (let t = step; t < settings.maxRayLength; t += step) {
+      const q = { x: p.x + d.x * t, y: p.y + d.y * t, z: p.z + d.z * t };
+      const key = map.key(q);
+      if (map.occupied.has(key)) {
+        if (t <= settings.viewDistance && !seen.has(key) && zones.wanted(q)) {
+          seen.add(key);
+          const bit = 1 << directionBin({ x: -d.x, y: -d.y, z: -d.z });
+          const mask = (map.views.get(key) ?? 0) | (overlay.bins.get(key) ?? 0);
+          if (commit) overlay.bins.set(key, (overlay.bins.get(key) ?? 0) | bit);
+          else if (!(mask & bit)) {
+            const saturation = popcount(mask) >= targetViews ? SATURATED_WEIGHT : 1;
+            value[i]! += settings.newAngleWeight * saturation * (1 - (0.4 * t) / settings.viewDistance);
+            newAngles[i]!++;
+          }
+        }
+        break;
+      }
+      if (zones.blocked(q)) break;
+      if (map.free.has(key)) continue;
+      if (unknownStart < 0) unknownStart = t;
+      else if (t - unknownStart > UNKNOWN_RUN) break;
+      if (!seen.has(key) && !overlay.unknown.has(key) && zones.wanted(q)) {
+        seen.add(key);
+        if (commit) overlay.unknown.add(key);
+        else {
+          value[i]! += 1;
+          unknown[i]!++;
+        }
+      }
+    }
+  }
+  return { value, unknown, newAngles };
+}
+
+type Scored = { position: Vec3; view: PlannedView | null; version: number };
+
+function bestView(
+  map: SpaceMap,
+  p: Vec3,
+  settings: ViewPlanSettings,
+  zones: ZoneRules,
+  overlay: Overlay,
+  dirs: Orientation[],
+  avoid: readonly AvoidView[],
+): PlannedView | null {
+  const scores = traceRays(map, p, settings, zones, overlay);
+  const nearbyFailures = avoid.filter((a) => length(sub(a.position, p)) < AVOID_RADIUS).map((a) => unityForward(a.pitch, a.yaw));
+  let best: PlannedView | null = null;
+  for (const o of dirs) {
+    if (nearbyFailures.some((f) => f.x * o.forward.x + f.y * o.forward.y + f.z * o.forward.z > AVOID_COS)) continue;
+    let gain = 0;
+    let unknown = 0;
+    let newAngles = 0;
+    for (const i of o.rays) {
+      gain += scores.value[i]!;
+      unknown += scores.unknown[i]!;
+      newAngles += scores.newAngles[i]!;
+    }
+    if (!best || gain > best.gain) best = { position: p, pitch: o.pitch, yaw: o.yaw, gain, unknown, newAngles };
+  }
+  return best;
+}
+
+/** Simple deterministic PRNG (mulberry32), so a plan can be reproduced in tests. */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Where a camera may be planned: seen-free cells connected (6-neighbour flood
+ * fill through seen-free cells) to an anchor, every one of them standing over
+ * a seen floor no further below than the highest viewHeight (plus a cell for
+ * rounding). Anchors are stations you placed and 360 stations, never shots
+ * the planner chose: the fill is redone every round on the latest map, so it
+ * already covers whatever planned shots revealed, and one bad shot can't
+ * become a foothold. That's the premise of viewHeights:
+ * shots are taken at those heights above a floor. Free space seen out of a
+ * window or over a balcony into a world's void has no floor under it, so the
+ * fill stops there instead of leaking out (and rooftops or ledges seen only
+ * through a window aren't connected to the inside by supported space).
+ *
+ * Returns cell key -> height of the floor under it (its cell's centre).
+ */
+export function reachableSpace(
+  map: SpaceMap,
+  anchors: readonly Vec3[],
+  origin: Vec3,
+  settings: Pick<ViewPlanSettings, "viewHeights" | "maxRadius">,
+  zones: ZoneRules,
+): Map<number, number> {
+  const s = map.cellSize;
+  const maxGap = Math.max(0, ...settings.viewHeights) + s;
+  const steps = Math.ceil(maxGap / s);
+  const centre = (ix: number, iy: number, iz: number): Vec3 => ({ x: (ix + 0.5) * s, y: (iy + 0.5) * s, z: (iz + 0.5) * s });
+  const isFreeKey = (key: number) => map.free.has(key) && !map.occupied.has(key);
+  /**
+   * Height of the seen floor under a cell, or null when no surface has been seen
+   * close enough below. (Cells in between may be unseen: depth rays are
+   * sampled sparsely, so a column is rarely seen through in full.)
+   */
+  const floorUnder = (ix: number, iy: number, iz: number): number | null => {
+    for (let k = 1; k <= steps; k++) if (map.occupied.has(cellKey(ix, iy - k, iz))) return (iy - k + 0.5) * s;
+    return null;
+  };
+  const memo = new Map<number, number | null>();
+  const passable = (ix: number, iy: number, iz: number, key: number): number | null => {
+    let floor = memo.get(key);
+    if (floor !== undefined) return floor;
+    floor = null;
+    if (isFreeKey(key)) {
+      const c = centre(ix, iy, iz);
+      if (length(sub(c, origin)) <= settings.maxRadius && zones.allowed(c)) floor = floorUnder(ix, iy, iz);
+    }
+    memo.set(key, floor);
+    return floor;
+  };
+
+  const reached = new Map<number, number>();
+  const queue: number[] = [];
+  const visit = (ix: number, iy: number, iz: number) => {
+    const key = cellKey(ix, iy, iz);
+    if (reached.has(key)) return;
+    const floor = passable(ix, iy, iz, key);
+    if (floor === null) return;
+    reached.set(key, floor);
+    queue.push(key);
+  };
+  for (const a of anchors) {
+    const ix = cellOf(a.x, s), iy = cellOf(a.y, s), iz = cellOf(a.z, s);
+    visit(ix, iy, iz);
+    // A station held higher than the view heights: drop down its column to where it is supported.
+    if (!reached.has(cellKey(ix, iy, iz))) {
+      for (let y = iy - 1; isFreeKey(cellKey(ix, y, iz)); y--) {
+        visit(ix, y, iz);
+        if (reached.has(cellKey(ix, y, iz))) break;
+      }
+    }
+  }
+  for (let head = 0; head < queue.length; head++) {
+    const { ix, iy, iz } = cellFromKey(queue[head]!);
+    visit(ix + 1, iy, iz);
+    visit(ix - 1, iy, iz);
+    visit(ix, iy + 1, iz);
+    visit(ix, iy - 1, iz);
+    visit(ix, iy, iz + 1);
+    visit(ix, iy, iz - 1);
+  }
+  return reached;
+}
+
+/**
+ * Candidate camera spots: reachable cells sampled uniformly at random, each
+ * lifted to every viewHeight above its floor, kept below the ceiling.
+ */
+export function candidateSpots(
+  map: SpaceMap,
+  reached: Map<number, number>,
+  settings: ViewPlanSettings,
+  zones: ZoneRules,
+  random: () => number,
+): { spots: Vec3[]; sampled: number } {
+  const s = map.cellSize;
+  const heights = settings.viewHeights.length ? settings.viewHeights : [0];
+  const maxHeight = Math.max(...heights);
+  // How many base cells to sample so roughly `candidates` spots come out.
+  const want = Math.max(1, Math.ceil(settings.candidates / Math.max(1, heights.length * 0.6)));
+  const sample: Array<{ c: Vec3; floor: number }> = [];
+  let seenCount = 0;
+  for (const [key, floor] of reached) {
+    seenCount++;
+    const pick = sample.length < want ? sample.length : Math.floor(random() * seenCount);
+    if (pick >= want) continue;
+    const { ix, iy, iz } = cellFromKey(key);
+    sample[pick] = { c: { x: (ix + 0.5) * s, y: (iy + 0.5) * s, z: (iz + 0.5) * s }, floor };
+  }
+  const spots: Vec3[] = [];
+  const taken = new Set<number>();
+  // Ceiling: the lowest surface above the spot in any column within the
+  // clearance of it (a ceiling seen at a distance is only hit here and there),
+  // up to where the highest shot plus its clearance would reach.
+  const reach = Math.ceil((settings.clearance + s * 0.5) / s);
+  const ceilingOver = (c: Vec3, floor: number): number | null => {
+    const ix = cellOf(c.x, s), iz = cellOf(c.z, s);
+    const top = cellOf(floor + maxHeight + settings.clearance + s, s);
+    for (let iy = cellOf(c.y, s); iy <= top; iy++) {
+      for (let dx = -reach; dx <= reach; dx++) {
+        for (let dz = -reach; dz <= reach; dz++) {
+          if (Math.hypot(dx, dz) > reach) continue;
+          if (map.occupied.has(cellKey(ix + dx, iy, iz + dz))) return (iy + 0.5) * s;
+        }
+      }
+    }
+    return null;
+  };
+  for (const { c, floor } of sample) {
+    const ceiling = ceilingOver(c, floor);
+    for (const h of heights) {
+      let y = floor + h;
+      if (ceiling !== null) y = Math.min(y, ceiling - settings.clearance);
+      if (y <= floor + settings.clearance) continue;
+      const p = { x: c.x, y, z: c.z };
+      const key = map.key(p);
+      if (taken.has(key) || !reached.has(key) || !zones.allowed(p) || !hasClearance(map, p, settings.clearance)) continue;
+      taken.add(key);
+      spots.push(p);
+    }
+  }
+  return { spots, sampled: sample.length };
+}
+
+/**
+ * Plans up to shotsPerRound shots that together add the most: unknown space
+ * plus nearby surfaces seen from new directions. Empty when nothing is worth
+ * at least minShotGain.
+ */
+export function planViews(
+  map: SpaceMap,
+  origin: Vec3,
+  anchors: readonly Vec3[],
+  fov: Fov,
+  settings: ViewPlanSettings,
+  zoneList: readonly Zone[] = [],
+  avoid: readonly AvoidView[] = [],
+  seed = Date.now(),
+  stats: PlanStats = { reachable: 0, sampled: 0, candidates: 0, bestGain: 0, ms: 0 },
+): PlannedView[] {
+  const t0 = performance.now();
+  const zones = new ZoneRules(zoneList);
+  const dirs = orientations(fov);
+  const overlay = new Overlay();
+  const reached = reachableSpace(map, anchors, origin, settings, zones);
+  const { spots, sampled } = candidateSpots(map, reached, settings, zones, rng(seed));
+  stats.reachable = reached.size;
+  stats.sampled = sampled;
+  stats.candidates = spots.length;
+
+  const score = (s: Scored) => {
+    s.view = bestView(map, s.position, settings, zones, overlay, dirs, avoid);
+    s.version = overlay.version;
+  };
+  let queue: Scored[] = spots.map((position) => ({ position, view: null, version: -1 }));
+  for (const s of queue) score(s);
+  stats.bestGain = Math.max(0, ...queue.map((s) => s.view?.gain ?? 0));
+  const byGain = (a: Scored, b: Scored) => (b.view?.gain ?? 0) - (a.view?.gain ?? 0);
+  queue = queue.filter((s) => (s.view?.gain ?? 0) >= settings.minShotGain).sort(byGain);
+
+  const picks: PlannedView[] = [];
+  const target = Math.max(1, Math.floor(settings.shotsPerRound));
+  while (picks.length < target && queue.length) {
+    const top = queue[0]!;
+    if (top.version !== overlay.version) {
+      // Stale: re-score against what's been picked; scores only go down.
+      score(top);
+      queue.shift();
+      if ((top.view?.gain ?? 0) >= settings.minShotGain) insertSorted(queue, top, byGain);
+      continue;
+    }
+    queue.shift();
+    const view = top.view!;
+    picks.push(view);
+    const o = dirs.find((d) => d.pitch === view.pitch && d.yaw === view.yaw)!;
+    traceRays(map, view.position, settings, zones, overlay, o.rays);
+    overlay.version++;
+    // The spot may still be worth another direction.
+    insertSorted(queue, top, byGain);
+  }
+  stats.ms = performance.now() - t0;
+  return picks;
+}
+
+function insertSorted<T>(list: T[], item: T, compare: (a: T, b: T) => number): void {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (compare(list[mid]!, item) <= 0) lo = mid + 1;
+    else hi = mid;
+  }
+  list.splice(lo, 0, item);
+}
+
+/** Orders shots as a nearest-neighbour tour from `start` (shorter camera jumps). */
+export function tourOrder(views: PlannedView[], start: Vec3): PlannedView[] {
+  const left = [...views];
+  const out: PlannedView[] = [];
+  let at = start;
+  while (left.length) {
+    let bi = 0;
+    for (let i = 1; i < left.length; i++) if (length(sub(left[i]!.position, at)) < length(sub(left[bi]!.position, at))) bi = i;
+    const [next] = left.splice(bi, 1);
+    out.push(next!);
+    at = next!.position;
+  }
+  return out;
+}

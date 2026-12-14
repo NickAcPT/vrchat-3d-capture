@@ -1,0 +1,20 @@
+{
+  "name": "world-scan",
+  "module": "src/server.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun src/server.ts",
+    "dev": "bun --watch src/server.ts",
+    "rebuild": "bun src/cli.ts rebuild",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/three": "^0.170.0",
+    "typescript": "^5"
+  }
+}

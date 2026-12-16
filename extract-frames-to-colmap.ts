@@ -1915,6 +1915,37 @@ export function lidarQuadrantIntrinsics(k: FrameMetadata["photoIntrinsics"]): Fr
   return { fx: k.fx / 2, fy: Math.abs(k.fy) / 2, cx: k.cx / 2, cy: k.cy / 2 };
 }
 
+// Avatar root block, from the bottom-left corner, y up: one float per row of 32 one-bit cells.
+const LIDAR_AVATAR_ROOT_ORIGIN_X = 136;
+const LIDAR_AVATAR_ROOT_ORIGIN_Y = 272;
+const LIDAR_AVATAR_ROOT_MARKER = 1234.5;
+
+/**
+ * World position of the avatar's root (the player's feet) in a lidar capture frame. Null when
+ * the frame has none: the avatar's CameraHUD shader is from before it was added, or no HUD.
+ */
+export function decodeLidarAvatarRoot({ data, width, height }: RgbImage): Vec3 | null {
+  const readRow = (row: number): number => {
+    let bits = 0;
+    for (let cell = 0; cell < 32; cell++) {
+      const left = LIDAR_AVATAR_ROOT_ORIGIN_X + cell * CELL_SIZE;
+      const bottom = LIDAR_AVATAR_ROOT_ORIGIN_Y + row * CELL_SIZE;
+      let sum = 0;
+      for (let dy = 2; dy < 6; dy++) {
+        for (let dx = 2; dx < 6; dx++) {
+          const at = ((height - 1 - bottom - dy) * width + left + dx) * 3;
+          sum += (data[at] ?? 0) + (data[at + 1] ?? 0) + (data[at + 2] ?? 0);
+        }
+      }
+      bits = (bits << 1) | (sum / (16 * 3) >= 128 ? 1 : 0);
+    }
+    return new Float32Array(new Int32Array([bits]).buffer)[0]!;
+  };
+  if (readRow(3) !== LIDAR_AVATAR_ROOT_MARKER) return null;
+  const root = { x: readRow(0), y: readRow(1), z: readRow(2) };
+  return isFiniteVec3(root) ? root : null;
+}
+
 // Splits every lidar capture frame into images/ (RGB quadrant), depths/,
 // depth_m/ and normals/, and rescales the intrinsics to the quadrant size.
 // Returns the quadrant size.

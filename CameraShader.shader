@@ -35,6 +35,10 @@
 //            extractor decodes each pixel by its nearest codebook colour.
 //            This undoes any per-pixel colour mapping (tonemapping, grading,
 //            tint, dithering), as long as it keeps the colours apart.
+//   avatar root: world position of the avatar's root (the player's feet), in
+//            8x8 px cells from x = 136, y = 272 (bottom-left corner, y up).
+//            One float per row, 32 bits, highest first: x, y, z, then the
+//            marker 1234.5 (older versions leave this area black).
 // Needs a lossless (PNG) capture of at least 1280 x 720. Spatial effects
 // (bloom, blur, lossy video) can still corrupt pixels; the extractor drops
 // the ones that match no codebook colour.
@@ -49,6 +53,9 @@ Shader "NickAc/CameraDataHUD"
         _Scale      ("Scale",           Float)  = 0.1
         [Toggle] _ShowDepthMap ("Show Depth Map", Float) = 0
         [Toggle] _ShowNormalMap ("Show Normal Map", Float) = 0
+        // Where the avatar's root is in this object's own space: -(local Y position) / (local Y scale),
+        // with the object placed straight above the root. The default fits the CameraHUD prefab (1 / 2.44).
+        _AvatarRootY ("Avatar root Y (object space)", Float) = -0.4098361
     }
 
     SubShader
@@ -213,7 +220,7 @@ Shader "NickAc/CameraDataHUD"
             
             
             
-            float _OffsetX, _OffsetY, _OffsetZ, _Scale, _ShowDepthMap, _ShowNormalMap, _LidarMode;
+            float _OffsetX, _OffsetY, _OffsetZ, _Scale, _ShowDepthMap, _ShowNormalMap, _LidarMode, _AvatarRootY;
 
             static const float kMetadataCellSizePx = 8.0;
             static const float kPayloadFloatCount = 11.0; // 3 floats for position + 4 for quaternion + 4 for fx/fy/cx/cy
@@ -255,6 +262,25 @@ Shader "NickAc/CameraDataHUD"
             // =================================================================
             // Lidar mode
             // =================================================================
+
+            static const float2 kAvatarRootOriginPx = float2(136.0, 272.0);
+            static const float kAvatarRootMarker = 1234.5;
+
+            // Avatar root bit at `cornerPx` (pixels from the bottom-left corner, y up).
+            // Returns false outside its area.
+            bool AvatarRootBit(float2 cornerPx, float3 avatarRoot, out float bit01)
+            {
+                bit01 = 0.0;
+                float2 cell = floor((cornerPx - kAvatarRootOriginPx) / kMetadataCellSizePx);
+                if (any(cell < 0.0) || cell.x > 31.0 || cell.y > 3.0) return false;
+
+                float f = cell.y == 0.0 ? avatarRoot.x
+                        : cell.y == 1.0 ? avatarRoot.y
+                        : cell.y == 2.0 ? avatarRoot.z
+                        : kAvatarRootMarker;
+                bit01 = ((asuint(f) >> (31u - (uint)cell.x)) & 1u) != 0u ? 1.0 : 0.0;
+                return true;
+            }
 
             static const float kLidarDepthMin = 0.01;
             static const float kLidarDepthMax = 1000.0;
@@ -336,7 +362,7 @@ Shader "NickAc/CameraDataHUD"
                 #endif
             }
 
-            float4 LidarFrag(float4 svPos)
+            float4 LidarFrag(float4 svPos, float3 avatarRoot)
             {
                 float2 screenSize = _ScreenParams.xy;
                 bool topDown = IsRenderTargetTopDown();
@@ -353,6 +379,7 @@ Shader "NickAc/CameraDataHUD"
                     float2 cornerPx = float2(imagePx.x, screenSize.y - imagePx.y);
                     float bit01 = 0.0;
                     if (MetadataStripBit(cornerPx, bit01)) return float4(bit01, bit01, bit01, 1.0);
+                    if (AvatarRootBit(cornerPx, avatarRoot, bit01)) return float4(bit01, bit01, bit01, 1.0);
 
                     float2 bookCell = floor((cornerPx - kLidarCodebookOriginPx) / kLidarCodebookCellPx);
                     if (all(bookCell >= 0.0) && all(bookCell < kLidarCodebookCells))
@@ -417,6 +444,7 @@ Shader "NickAc/CameraDataHUD"
                 float4 pos    : SV_POSITION;
                 float2 uv     : TEXCOORD0;
                 float4 vertex : TEXCOORD1; // clip-space position (with w)
+                nointerpolation float3 avatarRoot : TEXCOORD2; // world space
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -426,6 +454,7 @@ Shader "NickAc/CameraDataHUD"
                 UNITY_SETUP_INSTANCE_ID(v);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 o.uv = v.uv;
+                o.avatarRoot = mul(unity_ObjectToWorld, float4(0.0, _AvatarRootY, 0.0, 1.0)).xyz;
 
                 if (_LidarMode >= 0.5)
                 {
@@ -465,7 +494,7 @@ Shader "NickAc/CameraDataHUD"
                 // Hide outside the VRChat camera and inside mirror reflections
                 if (_VRChatCameraMode == 0.0 || _VRChatMirrorMode != 0.0) discard;
 
-                if (_LidarMode >= 0.5) return LidarFrag(i.pos);
+                if (_LidarMode >= 0.5) return LidarFrag(i.pos, i.avatarRoot);
 
                 static const float kMapSegmentCount = 3.0;
                 float2 screenPx = i.pos.xy;

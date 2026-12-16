@@ -27,6 +27,7 @@ This repo includes:
 - `CameraShader.shader`: a copy of the shader that embeds camera metadata into captured images.
 - `extract-frames-to-colmap.ts`: video-to-COLMAP conversion script.
 - `capture-path-with-usercamera-pose.ts`: capture an automatically generated user-camera path and write its images and COLMAP project.
+- `capture-rig-listener.ts`: capture people all around from buttons in the avatar's expressions menu (its parts are in `capture-rig/`).
 
 ### Caveats
 
@@ -60,3 +61,19 @@ Capture an automatically generated user-camera path through the local VRChat API
 ```powershell
 bun run .\capture-path-with-usercamera-pose.ts
 ```
+
+Capture whoever the camera is aimed at, and anyone standing close to them, from the avatar's expressions menu:
+```powershell
+bun install --cwd world-scan
+bun run .\capture-rig-listener.ts
+```
+
+This needs what [world-scan](world-scan/README.md) needs, an avatar with the current `CameraShader.shader`, and these bool parameters on it. The menu is not included in this repo:
+
+| Parameter | |
+|---|---|
+| `3dCaptureRig_Connected` | Kept on while the script is running |
+| `3dCaptureRig_Capture` | Takes the photos. Turned back off when they are taken |
+| `3dCaptureRig_SetCenter` | Optional: capture what is at the camera's position instead. Press again without moving the camera to undo |
+
+Each capture is saved as a world-scan project named `rig-<date>-<time>`, in the same scans folder as world-scan's own (`--root`, else `WORLD_SCAN_ROOT`, which can be set in `world-scan\.env`, else `world-scan\world-scans`).

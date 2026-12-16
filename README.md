@@ -27,12 +27,13 @@ This repo includes:
 - `CameraShader.shader`: a copy of the shader that embeds camera metadata into captured images.
 - `extract-frames-to-colmap.ts`: video-to-COLMAP conversion script.
 - `capture-path-with-usercamera-pose.ts`: capture an automatically generated user-camera path and write its images and COLMAP project.
-- `capture-rig-listener.ts`: capture people all around from buttons in the avatar's expressions menu (its parts are in `capture-rig/`).
+- `capture-rig-listener.ts`: capture 360 from the avatar's expressions menu.
+- `ThreeDPics.unitypackage`: Unity package for the toggles for capturing a 360 moment
 
 ### Caveats
 
 In no particular order:
-- The script does not automate the creation of a sparse point cloud - I have been using the [LichtFeld densification plugin](https://github.com/shadygm/Lichtfeld-Densification-Plugin) for that, although i've had success with loading the COLMAP model into Reality Scan (although you will have to clear the points3D.txt file because the import breaks otherwise)
+- The script does not automate the creation of a sparse point cloud, unless you're using the Lidar Mode from the updated shader file - I have been using the [LichtFeld densification plugin](https://github.com/shadygm/Lichtfeld-Densification-Plugin) for that, although i've had success with loading the COLMAP model into Reality Scan (although you will have to clear the points3D.txt file because the import breaks otherwise)
 - If the quad gets culled, the camera metadata will not be included in the images and you'll have to manually delete the ones that don't have it. Included is the `sync-colmap-images.ps1` script that will update the images.txt file and remove whatever images don't exist from there.
 - I have been using the Dolly system with my own circular paths, if your usecase is different, you'll have to bring your own.
 - You should make sure that the quad is only visible locally, and not to other players, otherwise their cameras will also have the metadata strip shown (and they will be confused)
@@ -62,18 +63,9 @@ Capture an automatically generated user-camera path through the local VRChat API
 bun run .\capture-path-with-usercamera-pose.ts
 ```
 
-Capture whoever the camera is aimed at, and anyone standing close to them, from the avatar's expressions menu:
+Capture a 360 still from the expressions menu:
 ```powershell
-bun install --cwd world-scan
 bun run .\capture-rig-listener.ts
 ```
 
-This needs what [world-scan](world-scan/README.md) needs, an avatar with the current `CameraShader.shader`, and these bool parameters on it. The menu is not included in this repo:
-
-| Parameter | |
-|---|---|
-| `3dCaptureRig_Connected` | Kept on while the script is running |
-| `3dCaptureRig_Capture` | Takes the photos. Turned back off when they are taken |
-| `3dCaptureRig_SetCenter` | Optional: capture what is at the camera's position instead. Press again without moving the camera to undo |
-
-Each capture is saved as a world-scan project named `rig-<date>-<time>`, in the same scans folder as world-scan's own (`--root`, else `WORLD_SCAN_ROOT`, which can be set in `world-scan\.env`, else `world-scan\world-scans`).
+Requires  the `ThreeDPics` prefab on the avatar first (needs [VRCFury](https://vrcfury.com/)). You also need the [world-scan](world-scan/README.md) setup and the `CameraShader.shader`, with captures showing up in world-scan as `rig-...` projects.

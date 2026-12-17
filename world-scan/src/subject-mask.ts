@@ -5,6 +5,9 @@
 // to that one say which cells of the box had a surface, the later ones which still do (floor,
 // furniture). The difference is the subject: its real shape rather than the whole box, so later
 // shots still train the world right around it.
+//
+// With subjectMoved it is the other way around: someone who was in a different place in every
+// shot can't be trained, so the shots they are in get the pixels that show them ignored.
 import { eulerMatrix, type Zone } from "./explore.ts";
 import { rotate, type Vec3 } from "./geometry.ts";
 import type { CaptureView } from "./pointcloud.ts";
@@ -19,6 +22,8 @@ const SCAN_STRIDE = 2;
 const MIN_HITS = 2;
 /** Cells the subject is grown by: for gaps between samples, and soft or antialiased edges. */
 const GROW_CELLS = 1;
+/** Pixels around someone who moved that are ignored with them: soft edges, and unreadable depth there. */
+const EDGE_PIXELS = 4;
 /** A shot's mask is worked out for blocks of this many pixels. */
 const BLOCK = 2;
 
@@ -106,8 +111,11 @@ export class SubjectVolume {
     this.after = new Uint8Array(total);
   }
 
-  /** Adds the surfaces a shot sees in the box: with the subject there, or of the world without it. */
-  add({ width, height, depth }: Depth, view: CaptureView, id: number): void {
+  /**
+   * Adds the surfaces a shot sees in the box: with the subject there, or of the world without it.
+   * Those of people who moved (`skip`, per pixel) are no part of a subject that stayed.
+   */
+  add({ width, height, depth }: Depth, view: CaptureView, id: number, skip?: Uint8Array): void {
     const hits = id <= this.zone.subjectUntil ? this.before : this.after;
     const { origin, toLocal } = raysIn(this.box, view);
     const { size, cell, n } = this;
@@ -115,7 +123,7 @@ export class SubjectVolume {
     for (let y = 0; y < height; y += SCAN_STRIDE) {
       for (let x = 0; x < width; x += SCAN_STRIDE) {
         const d = depth[y * width + x]!;
-        if (!(d > 0) || d === Infinity) continue;
+        if (!(d > 0) || d === Infinity || skip?.[y * width + x]) continue;
         toLocal(x, y, dir);
         const px = origin[0] + dir[0]! * d;
         const py = origin[1] + dir[1]! * d;
@@ -159,6 +167,30 @@ export class SubjectVolume {
   /** How many cells the subject takes up. */
   count(): number {
     return this.build().reduce((sum, v) => sum + (v === SUBJECT ? 1 : 0), 0);
+  }
+
+  /** Sets `out` to 1 for the pixels whose surface is in the box and, unless `any`, the subject's. */
+  markSurfaces({ width, height, depth }: Depth, view: CaptureView, out: Uint8Array, any = false): number {
+    const cells = any ? null : this.build();
+    const { origin, toLocal } = raysIn(this.box, view);
+    const { size, cell, n } = this;
+    const dir = new Float64Array(3);
+    let marked = 0;
+    for (let y = 0, i = 0; y < height; y++) {
+      for (let x = 0; x < width; x++, i++) {
+        const d = depth[i]!;
+        if (!(d > 0) || d === Infinity || out[i]) continue;
+        toLocal(x, y, dir);
+        const px = origin[0] + dir[0]! * d;
+        const py = origin[1] + dir[1]! * d;
+        const pz = origin[2] + dir[2]! * d;
+        if (!(px >= 0 && px < size[0] && py >= 0 && py < size[1] && pz >= 0 && pz < size[2])) continue;
+        if (cells && cells[(Math.floor(py / cell) * n[2] + Math.floor(pz / cell)) * n[0] + Math.floor(px / cell)] !== SUBJECT) continue;
+        out[i] = 1;
+        marked++;
+      }
+    }
+    return marked;
   }
 
   /**
@@ -205,4 +237,43 @@ export class SubjectVolume {
     }
     return marked;
   }
+}
+
+/** Grows the pixels set in `mask` by EDGE_PIXELS each way. */
+export function growEdges(mask: Uint8Array, width: number, height: number): Uint8Array {
+  const pass = (from: Uint8Array, lines: number, length: number, line: number, step: number): Uint8Array => {
+    const out = new Uint8Array(from.length);
+    for (let l = 0; l < lines; l++) {
+      let last = -Infinity; // the last set pixel before this one
+      for (let i = 0; i < length; i++) {
+        if (from[l * line + i * step]) last = i;
+        if (i - last <= EDGE_PIXELS) out[l * line + i * step] = 1;
+      }
+      last = Infinity;
+      for (let i = length - 1; i >= 0; i--) {
+        if (from[l * line + i * step]) last = i;
+        if (last - i <= EDGE_PIXELS) out[l * line + i * step] = 1;
+      }
+    }
+    return out;
+  };
+  return pass(pass(mask, height, width, width, 1), width, height, 1, width);
+}
+
+/** The pixels of shot `id` to ignore, for all the boxes. */
+export function ignoredPixels(volumes: readonly SubjectVolume[], frame: Depth, view: CaptureView, id: number): { ignored: Uint8Array; count: number } {
+  let ignored: Uint8Array = new Uint8Array(frame.depth.length);
+  let people = 0;
+  for (const v of volumes) if (v.zone.subjectMoved && id <= v.zone.subjectUntil) people += v.markSurfaces(frame, view, ignored);
+  if (people) ignored = growEdges(ignored, frame.width, frame.height);
+  for (const v of volumes) if (!v.zone.subjectMoved && id > v.zone.subjectUntil) v.mark(frame, view, ignored);
+  return { ignored, count: ignored.reduce((n, on) => n + on, 0) };
+}
+
+/** Adds a shot to all the boxes. */
+export function addShot(volumes: readonly SubjectVolume[], frame: Depth, view: CaptureView, id: number): void {
+  const moved = volumes.filter((v) => v.zone.subjectMoved && id <= v.zone.subjectUntil);
+  const skip = moved.length ? new Uint8Array(frame.depth.length) : undefined;
+  for (const v of moved) v.markSurfaces(frame, view, skip!, true);
+  for (const v of volumes) v.add(frame, view, id, v.zone.subjectMoved ? undefined : skip);
 }

@@ -109,6 +109,11 @@ export type Zone = {
    * this shot. Later shots get the pixels that look through it masked (see subject-mask.ts).
    */
   subjectUntil?: number;
+  /**
+   * With subjectUntil: they moved while the shots were taken, so they are to be left out. The
+   * shots up to that one get their pixels masked, and the later ones nothing.
+   */
+  subjectMoved?: boolean;
 };
 
 /**

@@ -82,6 +82,8 @@ export class Scanner {
   }
 
   private masking = false;
+  /** The boxes changed while a masks job ran. */
+  private redoMasks = false;
 
   stop(): boolean {
     if (!this.abort) return false;
@@ -731,7 +733,21 @@ export class Scanner {
 
   /** Redoes masks/ for the subject zones (people who were only there in the earlier shots). */
   runMasks(project: Project): void {
-    this.start("masks", project, (signal) => this.writeMasks(project, true, signal));
+    if (this.job?.kind === "masks" && this.job.slug === project.slug) {
+      // The boxes changed under it: start over with the new ones.
+      this.redoMasks = true;
+      this.abort?.abort();
+      return;
+    }
+    this.start("masks", project, async (signal) => {
+      for (;;) {
+        this.redoMasks = false;
+        await this.writeMasks(project, true, signal);
+        if (!this.redoMasks) return;
+        this.abort = new AbortController();
+        signal = this.abort.signal;
+      }
+    });
   }
 
   private async writeMasks(project: Project, all: boolean, signal: AbortSignal): Promise<void> {
@@ -740,6 +756,7 @@ export class Scanner {
     try {
       const { subject, written, masked, fraction, left } = await project.writeSubjectMasks(all, signal, this.progress("Masking people"));
       const shots = (n: number) => `${n} shot${n === 1 ? "" : "s"}`;
+      if (this.redoMasks) return;
       if (left) this.log(`Masks stopped: ${shots(left)} still without theirs. The next capture or Update masks does them`, "warn");
       else if (!project.needsSubjectMasks) this.log("No box has people in it any more: masks/ put back");
       else if (written === 0) return;
@@ -747,7 +764,7 @@ export class Scanner {
       else {
         const mode = project.state.settings.output.skyMask ? "segment_and_ignore" : "ignore (or segment_and_ignore)";
         this.log(
-          `Wrote masks/ of ${shots(written)}: ${masked} look through the people${masked ? ` (${(fraction * 100).toFixed(1)}% of their pixels on average)` : ""}, ${seconds(t)}. ` +
+          `Wrote masks/ of ${shots(written)}: ${masked} have people to ignore${masked ? ` (${(fraction * 100).toFixed(1)}% of their pixels on average)` : ""}, ${seconds(t)}. ` +
             (all ? `Train with mask mode ${mode}` : "Use Update masks once before training"),
         );
       }

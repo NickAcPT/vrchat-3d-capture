@@ -7,7 +7,7 @@ type Station = { id: number; kind: "360" | "single" | "explore"; position: Vec3;
 type Settings = Record<string, Record<string, unknown> | boolean>;
 type Shot = { id: number; station: number; pitch: number; yaw: number; image: string; photoPos: Vec3 };
 /** `rotation`: Euler degrees, as Unity's Transform.eulerAngles. */
-type Zone = { id: number; mode: "include" | "exclude"; center: Vec3; size: Vec3; rotation?: Vec3; subjectUntil?: number };
+type Zone = { id: number; mode: "include" | "exclude"; center: Vec3; size: Vec3; rotation?: Vec3; subjectUntil?: number; subjectMoved?: boolean };
 type Summary = {
   name: string;
   slug: string;
@@ -1334,7 +1334,10 @@ function renderZones(): void {
     mode.value = zone.mode;
     mode.addEventListener("change", () => {
       zone.mode = mode.value as Zone["mode"];
-      if (zone.mode === "include") delete zone.subjectUntil;
+      if (zone.mode === "include") {
+        delete zone.subjectUntil;
+        delete zone.subjectMoved;
+      }
       void saveZones();
     });
     const here = document.createElement("button");
@@ -1389,7 +1392,10 @@ function renderZones(): void {
   });
 }
 
-/** "People were here up to shot N": later shots get what they see through them masked. */
+/**
+ * "People were here up to shot N": later shots get what they see through them masked, or, for
+ * people who moved, the shots up to that one get them masked.
+ */
 function subjectRow(zone: Zone): HTMLElement {
   const row = document.createElement("div");
   row.className = "zone-subject";
@@ -1399,8 +1405,13 @@ function subjectRow(zone: Zone): HTMLElement {
   on.checked = zone.subjectUntil !== undefined;
   on.disabled = !current?.captures.length;
   on.addEventListener("change", () => {
-    if (on.checked) zone.subjectUntil = Math.max(...current!.captures.map((c) => c.id));
-    else delete zone.subjectUntil;
+    // The same shot as in the other boxes, when there are any: the people tend to leave together.
+    const other = current!.zones.find((z) => z !== zone && z.subjectUntil !== undefined)?.subjectUntil;
+    if (on.checked) zone.subjectUntil = other ?? Math.max(...current!.captures.map((c) => c.id));
+    else {
+      delete zone.subjectUntil;
+      delete zone.subjectMoved;
+    }
     void saveZones();
   });
   label.append(on, " People were here up to shot");
@@ -1417,6 +1428,18 @@ function subjectRow(zone: Zone): HTMLElement {
     zone.subjectUntil = v;
     void saveZones();
   });
+  const what = document.createElement("select");
+  what.append(new Option("They stayed: keep them", "stayed"), new Option("They moved: leave them out", "moved"));
+  what.value = zone.subjectMoved ? "moved" : "stayed";
+  what.disabled = !on.checked;
+  what.title =
+    "Stayed: later shots ignore what they see through them. " +
+    "Moved: the shots they are in ignore them, so they don't train as a ghost. Keep this box clear of people who stayed";
+  what.addEventListener("change", () => {
+    if (what.value === "moved") zone.subjectMoved = true;
+    else delete zone.subjectMoved;
+    void saveZones();
+  });
   const redo = document.createElement("button");
   redo.type = "button";
   redo.textContent = "Update masks";
@@ -1425,7 +1448,7 @@ function subjectRow(zone: Zone): HTMLElement {
   redo.addEventListener("click", () => {
     api(`/api/projects/${current!.slug}/masks`, { method: "POST" }).catch((error: unknown) => log((error as Error).message, "error"));
   });
-  row.append(label, until, redo);
+  row.append(label, until, what, redo);
   return row;
 }
 

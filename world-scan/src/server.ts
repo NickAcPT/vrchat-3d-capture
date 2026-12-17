@@ -31,7 +31,7 @@ function parseZone(value: unknown, index: number): Zone {
     center: parseVec(z.center, "center"),
     size: { x: Math.abs(size.x), y: Math.abs(size.y), z: Math.abs(size.z) },
     rotation: normalizeRotation(zoneRotation(z.rotation)),
-    ...(z.mode === "exclude" && Number.isSafeInteger(z.subjectUntil) ? { subjectUntil: Math.max(1, z.subjectUntil as number) } : {}),
+    ...(z.mode === "exclude" && Number.isSafeInteger(z.subjectUntil) ? { subjectUntil: Math.max(1, z.subjectUntil as number), ...(z.subjectMoved === true ? { subjectMoved: true } : {}) } : {}),
   };
 }
 
@@ -238,12 +238,12 @@ const server = Bun.serve({
           const p = project(req.params.slug);
           const body: unknown = await req.json();
           if (!Array.isArray(body)) throw new Error("Send an array of zones");
-          const subjects = () => (p.state.zones ?? []).filter(isSubjectZone).map((z) => `${z.id}:${z.subjectUntil}`).join();
+          const subjects = () => (p.state.zones ?? []).filter(isSubjectZone).map((z) => `${z.id}:${z.subjectUntil}:${z.subjectMoved === true}`).join();
           const before = subjects();
           p.state.zones = body.map(parseZone);
           p.saveState();
           // Moving a box doesn't redo the masks each time: the button does, and so does the next capture.
-          if (subjects() !== before && p.state.captures.length && !scanner.job) scanner.runMasks(p);
+          if (subjects() !== before && p.state.captures.length && (!scanner.job || scanner.job.kind === "masks")) scanner.runMasks(p);
           return Response.json({ zones: p.state.zones });
         }),
     },

@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import type { Quat, Vec3 } from "./src/geometry.ts";
 import { rotate } from "./src/geometry.ts";
-import { combineMask, SubjectVolume, type SubjectZone } from "./src/subject-mask.ts";
+import { addShot, combineMask, ignoredPixels, SubjectVolume, type SubjectZone } from "./src/subject-mask.ts";
 
 const W = 320, H = 180;
 const K = { fx: 160, fy: 160, cx: W / 2, cy: H / 2 };
@@ -64,4 +64,22 @@ for (const turn of [0, 30]) {
 test("levels: ignored 0, sky 128, the rest 255", () => {
   expect([...combineMask(Uint8Array.of(0, 0, 255, 255), Uint8Array.of(0, 1, 0, 1))]).toEqual([128, 0, 255, 0]);
   expect([...combineMask(null, Uint8Array.of(0, 1))]).toEqual([255, 0]);
+});
+
+test("someone who moved is ignored in the shots they are in, and nowhere else", () => {
+  const zone = { id: 1, mode: "exclude" as const, center: { x: 0, y: 1, z: 0 }, size: { x: 2, y: 2.2, z: 2 }, subjectUntil: 12 };
+  const moved = new SubjectVolume({ ...zone, subjectMoved: true });
+  const stayed = new SubjectVolume({ ...zone, size: { x: 3, y: 2.2, z: 3 } });
+  const volumes = [moved, stayed];
+  // In the first 8 of the 12 shots only, then gone; 12 more of the world without them.
+  const shots = Array.from({ length: 24 }, (_, i) => ({ ...shoot(...around(i * 30 + (i > 11 ? 7 : 0), 2.5), i < 8), id: i + 1, there: i < 8 }));
+  for (const s of shots) addShot(volumes, s.frame, s.view, s.id);
+  expect(stayed.count()).toBe(0); // they are not protected by the other box
+  for (const s of shots) {
+    const { ignored, count } = ignoredPixels(volumes, s.frame, s.view, s.id);
+    if (!s.there) { expect(count).toBe(0); continue; }
+    const total = s.person.reduce((a, b) => a + b, 0);
+    expect(s.person.reduce((a, b, i) => a + (b && !ignored[i] ? 1 : 0), 0) / total).toBeLessThan(0.02);
+    expect(count / total).toBeLessThan(1.5);
+  }
 });

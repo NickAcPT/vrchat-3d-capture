@@ -21,7 +21,7 @@ import { decodePool } from "./decode-pool.ts";
 import { DEFAULT_EXPLORE_SETTINGS, SpaceMap, zoneRotation, type ExploreSettings, type Zone } from "./explore.ts";
 import { DEG, length, rotate, sub, unityForward, type Quat, type Vec3 } from "./geometry.ts";
 import { compressDepthMetersFile, DEFAULT_OUTPUT_SETTINGS, DEPTH_SCALES_NOTE, depthMetersFiles, readDepthMeters, rewriteDepthOutputs, skyMask, writeMask, type DepthScaleEntry, type OutputSettings } from "./outputs.ts";
-import { combineMask, isSubjectZone, SubjectVolume } from "./subject-mask.ts";
+import { addShot, combineMask, ignoredPixels, isSubjectZone, SubjectVolume } from "./subject-mask.ts";
 import { DEFAULT_PANORAMA_SETTINGS, type PanoramaSettings } from "./plan.ts";
 import { DEFAULT_SKYBOX_SETTINGS, type SkyboxSettings } from "./skybox.ts";
 import {
@@ -138,7 +138,7 @@ export type SubjectMaskResult = {
   /** Cells the people take up. */
   subject: number;
   written: number;
-  /** Of those, the shots that look through the people, and how much of them that is on average. */
+  /** Of those, the shots with anything ignored, and how much of them that is on average. */
   masked: number;
   fraction: number;
   /** Shots still without their mask, after a stop. */
@@ -676,8 +676,8 @@ export class Project {
   private subjects: { key: string; volumes: SubjectVolume[]; added: Set<number> } | null = null;
 
   /**
-   * Writes masks/ PNGs: what later shots see through a subject zone's people is ignored (0),
-   * and the sky is 128 instead of 0 when sky masks are on (see combineMask). Without subject
+   * Writes masks/ PNGs: what later shots see through a subject zone's people is ignored (0), as
+   * are people who moved in the shots they are in, and the sky is 128 instead of 0 when sky masks are on (see combineMask). Without subject
    * zones (any more), masks/ goes back to just the sky masks, or to nothing.
    *
    * Only shots without a mask for the current boxes get one, unless `all`. Later shots also
@@ -695,7 +695,7 @@ export class Project {
       this.saveState();
       return result;
     }
-    const key = JSON.stringify(zones.map((z) => [z.subjectUntil, z.center, z.size, z.rotation]));
+    const key = JSON.stringify(zones.map((z) => [z.subjectUntil, z.center, z.size, z.rotation, z.subjectMoved === true]));
     const before = this.state.subjectMasks;
     const ids = new Set(captures.map((c) => c.id));
     const done = new Set(!all && typeof before === "object" && before.key === key && before.sky === sky ? before.done.filter((id) => ids.has(id)) : []);
@@ -713,7 +713,7 @@ export class Project {
     for (const c of unread) {
       if (signal.aborted) break;
       const frame = load(c);
-      for (const v of volumes) v.add(frame, c, c.id);
+      addShot(volumes, frame, c, c.id);
       added.add(c.id);
       onProgress?.(++progress, total);
       await new Promise<void>((resolve) => setImmediate(resolve)); // the server keeps answering
@@ -724,9 +724,7 @@ export class Project {
         const c = queue.shift();
         if (!c) break;
         const frame = load(c);
-        const ignored = new Uint8Array(frame.depth.length);
-        let count = 0;
-        for (const v of volumes) if (c.id > v.zone.subjectUntil) count += v.mark(frame, c, ignored);
+        const { ignored, count } = ignoredPixels(volumes, frame, c, c.id);
         const skyPixels = sky ? skyMask(frame.depth, c.width) : null;
         await writeMask(this.root, frameName(c.id), c.width, c.height, !zones.length && skyPixels ? skyPixels : combineMask(skyPixels, ignored));
         done.add(c.id);

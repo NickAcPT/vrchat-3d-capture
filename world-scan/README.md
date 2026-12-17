@@ -168,14 +168,19 @@ would train them away.
 Every capture job masks its new shots when it ends. *Update masks* redoes all of
 them: use it after you move the box, and once before training, since later shots
 show more of what was there anyway and so make the older masks tighter. *Stop*
-during masking leaves the rest for the next time. The shots up to that number show where the people were, and the
-later ones what was there anyway (the floor), so a later shot loses only what it
-sees through them, not the whole box. People who moved between shots are covered
-everywhere they were seen.
+during masking leaves the rest for the next time. The shots up to that number
+show where the people were, and the later ones what was there anyway (the
+floor), so a later shot loses only what it sees through them, not the whole box.
+
+**Someone moved** while the shots were taken, such as a passer-by: they would
+train as a ghost. Put a second box around where they went, with the same shot
+number, and pick *They moved: leave them out*. Now it is the shots they are in
+that ignore them, so this needs later shots of the box without them. Keep it
+clear of people who stayed: whatever of them is in it is left out too.
 
 | Value | Meaning |
 |---|---|
-| 0 | Ignored: looks through the people |
+| 0 | Ignored: looks through the people, or shows someone who moved |
 | 128 | No surface (sky), with *Sky masks* on |
 | 255 | Trained |
 

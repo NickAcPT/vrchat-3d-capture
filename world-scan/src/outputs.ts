@@ -206,6 +206,10 @@ export function skyMask(depth: Float32Array, width: number): Uint8Array {
   return out;
 }
 
+export function writeMask(root: string, name: string, width: number, height: number, mask: Uint8Array): Promise<void> {
+  return encodeImage(join(root, "masks", `${name}.png`), mask, width, height, "gray");
+}
+
 /** depths/ PNG data and scales.json entry for one frame's depth. */
 function encodeDepth(depth: Float32Array, format: DepthFormat): { entry: DepthScaleEntry; depth16: Buffer } {
   let peakInverse = 0;

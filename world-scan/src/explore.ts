@@ -98,7 +98,18 @@ export const DEFAULT_EXPLORE_SETTINGS: ExploreSettings = {
  * counts unexplored space) inside them. "exclude": no stations or paths
  * inside, and they block the gain rays like a wall.
  */
-export type Zone = { id: number; mode: "include" | "exclude"; center: Vec3; size: Vec3; rotation?: Vec3 };
+export type Zone = {
+  id: number;
+  mode: "include" | "exclude";
+  center: Vec3;
+  size: Vec3;
+  rotation?: Vec3;
+  /**
+   * Keep-out boxes only: something that has since gone (people) was in here up to and including
+   * this shot. Later shots get the pixels that look through it masked (see subject-mask.ts).
+   */
+  subjectUntil?: number;
+};
 
 /**
  * Unity's rotation matrix for Euler angles in degrees (Quaternion.Euler:

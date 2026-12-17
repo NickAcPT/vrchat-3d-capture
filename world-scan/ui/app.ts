@@ -7,7 +7,7 @@ type Station = { id: number; kind: "360" | "single" | "explore"; position: Vec3;
 type Settings = Record<string, Record<string, unknown> | boolean>;
 type Shot = { id: number; station: number; pitch: number; yaw: number; image: string; photoPos: Vec3 };
 /** `rotation`: Euler degrees, as Unity's Transform.eulerAngles. */
-type Zone = { id: number; mode: "include" | "exclude"; center: Vec3; size: Vec3; rotation?: Vec3 };
+type Zone = { id: number; mode: "include" | "exclude"; center: Vec3; size: Vec3; rotation?: Vec3; subjectUntil?: number };
 type Summary = {
   name: string;
   slug: string;
@@ -641,7 +641,7 @@ function renderGizmoBar(): void {
 
 /** Mirrors a zone's values into its card (and the gizmo bar) while it is dragged. */
 function showZoneValues(zone: Zone): void {
-  for (const input of document.querySelectorAll<HTMLInputElement>(`.zone[data-zone="${zone.id}"] input`)) {
+  for (const input of document.querySelectorAll<HTMLInputElement>(`.zone[data-zone="${zone.id}"] input[data-field]`)) {
     const field = input.dataset.field as "center" | "size" | "rotation";
     const axis = input.dataset.axis as "x" | "y" | "z";
     const value = field === "rotation" ? (zone.rotation ?? { x: 0, y: 0, z: 0 })[axis] : zone[field][axis];
@@ -1334,6 +1334,7 @@ function renderZones(): void {
     mode.value = zone.mode;
     mode.addEventListener("change", () => {
       zone.mode = mode.value as Zone["mode"];
+      if (zone.mode === "include") delete zone.subjectUntil;
       void saveZones();
     });
     const here = document.createElement("button");
@@ -1383,8 +1384,49 @@ function renderZones(): void {
       }
     }
     card.append(head, grid);
+    if (zone.mode === "exclude") card.append(subjectRow(zone));
     list.append(card);
   });
+}
+
+/** "People were here up to shot N": later shots get what they see through them masked. */
+function subjectRow(zone: Zone): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "zone-subject";
+  const label = document.createElement("label");
+  const on = document.createElement("input");
+  on.type = "checkbox";
+  on.checked = zone.subjectUntil !== undefined;
+  on.disabled = !current?.captures.length;
+  on.addEventListener("change", () => {
+    if (on.checked) zone.subjectUntil = Math.max(...current!.captures.map((c) => c.id));
+    else delete zone.subjectUntil;
+    void saveZones();
+  });
+  label.append(on, " People were here up to shot");
+  label.title = "For people (or anything else) who are gone in the shots taken since. Later shots get masks, so training ignores the pixels that look through where they were";
+  const until = document.createElement("input");
+  until.type = "number";
+  until.min = "1";
+  until.step = "1";
+  until.disabled = !on.checked;
+  until.value = String(zone.subjectUntil ?? "");
+  until.addEventListener("change", () => {
+    const v = Math.round(Number(until.value));
+    if (!(v >= 1)) return;
+    zone.subjectUntil = v;
+    void saveZones();
+  });
+  const redo = document.createElement("button");
+  redo.type = "button";
+  redo.textContent = "Update masks";
+  redo.title = "Redo all of masks/: after moving the box, and once before training. Captures only mask their own shots";
+  redo.disabled = !on.checked;
+  redo.addEventListener("click", () => {
+    api(`/api/projects/${current!.slug}/masks`, { method: "POST" }).catch((error: unknown) => log((error as Error).message, "error"));
+  });
+  row.append(label, until, redo);
+  return row;
 }
 
 async function saveZones(): Promise<void> {

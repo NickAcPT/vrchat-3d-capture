@@ -154,6 +154,36 @@ it. Where boxes overlap, a click picks the smallest; click again to cycle.
 Zones are saved per project when you let go, and re-read before every station,
 so you can change them during a run.
 
+### People who have left
+
+For adding the empty world to a scan of people, such as one from the capture rig.
+Every shot taken after they left sees straight through where they were, which
+would train them away.
+
+1. Put a **Keep out** box around them, and tick *People were here up to shot*.
+   The number is the last shot they are in (it starts at the project's last one).
+2. Scan the world into the same project. A rig scan has no station to explore
+   from, so start with a *360° here* outside the box.
+
+Every capture job masks its new shots when it ends. *Update masks* redoes all of
+them: use it after you move the box, and once before training, since later shots
+show more of what was there anyway and so make the older masks tighter. *Stop*
+during masking leaves the rest for the next time. The shots up to that number show where the people were, and the
+later ones what was there anyway (the floor), so a later shot loses only what it
+sees through them, not the whole box. People who moved between shots are covered
+everywhere they were seen.
+
+| Value | Meaning |
+|---|---|
+| 0 | Ignored: looks through the people |
+| 128 | No surface (sky), with *Sky masks* on |
+| 255 | Trained |
+
+Train with mask mode `segment_and_ignore`, in LichtFeld Studio or Spirula
+Studio. Plain `ignore` works too while *Sky masks* is off. Plain `segment`
+doesn't: it would train the people to be empty. Unticking the box puts
+`masks/` back to the sky masks, or removes it when those are off.
+
 ## HDR
 
 Off by default. It shoots every pose at each exposure in *Brackets* (default
@@ -227,7 +257,7 @@ skipped.
 | `depths/` | 16-bit PNG, 0 = no surface or unreadable. *depths/ format* is **LichtFeld** (default: inverse depth, as `extract-frames-to-colmap.ts --lidar`) or **Spirula** (linear z-depth, `v / 65535 * png16_linear_scale` m, where the scale is the frame's 99.9th-percentile depth; set `input_depth_is_ray_depth = false`). Changing it rewrites every shot's `depths/` from `depth_m/` as a job (or run `bun src/cli.ts rewrite-depths <slug>`). Per-frame scales are in `depth_m/scales.json`. |
 | `depth_m/frame_NNNNNN.npy.zst` | float32 metres (inf = no surface, NaN = unreadable): a standard `.npy` compressed with zstd, about 40× smaller and lossless. In Python: `np.load(io.BytesIO(zstandard.ZstdDecompressor().decompress(path.read_bytes())))`. Older shots' plain `.npy` files still load; `bun src/cli.ts compress-depths <slug>` converts them, deleting each original only after its copy reads back identical. |
 | `normals/` | Same format as `extract-frames-to-colmap.ts --lidar`. |
-| `masks/frame_NNNNNN.png` | *Sky masks*: 8-bit, black where depth is infinite (no surface), white elsewhere. Unreadable pixels take the nearest readable one, as in `make-depth-masks.py`. |
+| `masks/frame_NNNNNN.png` | *Sky masks*: 8-bit, black where depth is infinite (no surface), white elsewhere. With a people box the levels differ; see *People who have left*. Unreadable pixels take the nearest readable one, as in `make-depth-masks.py`. |
 | `cameras.txt`, `images.txt` | COLMAP, same conventions as the extractor. *COLMAP origin* sets (0, 0, 0); see below. Changing it rewrites the COLMAP files, and the log says where the origin ended up. |
 | `points3D.txt`, `points3D.ply` | Voxel-averaged cloud from all depth maps. The PLY has normals. |
 | `<slug>.decoded.json` | Per-frame poses. |

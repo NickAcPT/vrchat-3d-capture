@@ -25,7 +25,7 @@ import { panoramaOrientations, poseAt } from "./plan.ts";
 import { SKYBOX_CAMERA_PARAMETERS, SKYBOX_FACES, stitchEquirect, type SkyboxFace } from "./skybox.ts";
 import { BadFrameError, HudMissingError, normalizeBrackets, Project, StaleFrameError, type ExposureBracket, type StationKind } from "./project.ts";
 
-export type JobKind = "360" | "single" | "explore" | "rebuild" | "delete" | "depths" | "export" | "skybox";
+export type JobKind = "360" | "single" | "explore" | "rebuild" | "delete" | "depths" | "export" | "skybox" | "masks";
 
 export type ScanEvent =
   | { type: "log"; level: "info" | "warn" | "error"; message: string; t: number }
@@ -39,6 +39,9 @@ export type JobStatus = {
   progress: { done: number; total: number };
   message: string;
 };
+
+/** Jobs that add shots: those get their subject masks after them. */
+const MASKS_AFTER: ReadonlySet<JobKind> = new Set(["360", "single", "explore"]);
 
 const TOGGLE_SETTLE_MS = 600;
 const CAPTURE_ATTEMPTS = 3;
@@ -78,24 +81,36 @@ export class Scanner {
     this.emit({ type: "job", job: { ...this.job }, t: Date.now() });
   }
 
+  private masking = false;
+
   stop(): boolean {
     if (!this.abort) return false;
     this.abort.abort();
-    this.log("Stopping after the current photo...", "warn");
+    this.log(this.masking ? "Stopping the masks..." : "Stopping after the current photo...", "warn");
     return true;
   }
 
   start(kind: JobKind, project: Project, run: (signal: AbortSignal) => Promise<void>): void {
     if (this.job) throw new Error(`A ${this.job.kind} job is already running for ${this.job.slug}`);
-    if (project.stale && kind !== "rebuild" && kind !== "delete" && kind !== "depths" && kind !== "skybox") {
+    if (project.stale && kind !== "rebuild" && kind !== "delete" && kind !== "depths" && kind !== "skybox" && kind !== "masks") {
       throw new Error("This project's point cloud and space map are out of date; rebuild them first (Rebuild cloud)");
     }
     this.abort = new AbortController();
     this.job = { kind, slug: project.slug, startedAt: Date.now(), progress: { done: 0, total: 0 }, message: "Starting" };
     this.emit({ type: "job", job: { ...this.job }, t: Date.now() });
     const signal = this.abort.signal;
+    const logError = (error: unknown) => this.log(error instanceof Error ? error.message : String(error), "error");
     run(signal)
-      .catch((error: unknown) => this.log(error instanceof Error ? error.message : String(error), "error"))
+      .catch(logError)
+      // After a failed or stopped job too: the shots it did take need their masks.
+      .then(() => {
+        // A depths job rewrites masks/ without the people (with sky masks on), so all of them are redone.
+        if (!project.needsSubjectMasks || !(MASKS_AFTER.has(kind) || kind === "depths")) return;
+        // Its own signal: Stop ends the capture, and a second Stop the masks.
+        this.abort = new AbortController();
+        return this.writeMasks(project, kind === "depths", this.abort.signal);
+      })
+      .catch(logError)
       .finally(() => {
         this.job = null;
         this.abort = null;
@@ -712,6 +727,33 @@ export class Scanner {
           `${skyMask ? " plus masks/" : ""} in ${seconds(t)}`,
       );
     });
+  }
+
+  /** Redoes masks/ for the subject zones (people who were only there in the earlier shots). */
+  runMasks(project: Project): void {
+    this.start("masks", project, (signal) => this.writeMasks(project, true, signal));
+  }
+
+  private async writeMasks(project: Project, all: boolean, signal: AbortSignal): Promise<void> {
+    const t = performance.now();
+    this.masking = true;
+    try {
+      const { subject, written, masked, fraction, left } = await project.writeSubjectMasks(all, signal, this.progress("Masking people"));
+      const shots = (n: number) => `${n} shot${n === 1 ? "" : "s"}`;
+      if (left) this.log(`Masks stopped: ${shots(left)} still without theirs. The next capture or Update masks does them`, "warn");
+      else if (!project.needsSubjectMasks) this.log("No box has people in it any more: masks/ put back");
+      else if (written === 0) return;
+      else if (subject === 0) this.log("Masks: no people found in the box in the shots they should be in; check the box and the shot number", "warn");
+      else {
+        const mode = project.state.settings.output.skyMask ? "segment_and_ignore" : "ignore (or segment_and_ignore)";
+        this.log(
+          `Wrote masks/ of ${shots(written)}: ${masked} look through the people${masked ? ` (${(fraction * 100).toFixed(1)}% of their pixels on average)` : ""}, ${seconds(t)}. ` +
+            (all ? `Train with mask mode ${mode}` : "Use Update masks once before training"),
+        );
+      }
+    } finally {
+      this.masking = false;
+    }
   }
 
   runRebuild(project: Project, reason?: string): void {

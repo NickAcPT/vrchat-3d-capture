@@ -18,7 +18,8 @@ import { scansRoot } from "./args.ts";
 import { decodePool } from "./decode-pool.ts";
 import { DEFAULT_EXPLORE_SETTINGS, SpaceMap, zoneRotation, type ExploreSettings, type Zone } from "./explore.ts";
 import { DEG, length, rotate, sub, unityForward, type Quat, type Vec3 } from "./geometry.ts";
-import { compressDepthMetersFile, DEFAULT_OUTPUT_SETTINGS, DEPTH_SCALES_NOTE, depthMetersFiles, readDepthMeters, rewriteDepthOutputs, type DepthScaleEntry, type OutputSettings } from "./outputs.ts";
+import { compressDepthMetersFile, DEFAULT_OUTPUT_SETTINGS, DEPTH_SCALES_NOTE, depthMetersFiles, readDepthMeters, rewriteDepthOutputs, skyMask, writeMask, type DepthScaleEntry, type OutputSettings } from "./outputs.ts";
+import { combineMask, isSubjectZone, SubjectVolume } from "./subject-mask.ts";
 import { DEFAULT_PANORAMA_SETTINGS, type PanoramaSettings } from "./plan.ts";
 import { DEFAULT_SKYBOX_SETTINGS, type SkyboxSettings } from "./skybox.ts";
 import {
@@ -120,10 +121,26 @@ export type ProjectState = {
   mapSettings?: string;
   /** Include / exclude boxes for Explore. */
   zones?: Zone[];
+  /**
+   * masks/ was written for subject zones: which boxes (`key`), whether with the sky, and the
+   * shots that have theirs. `true` in projects saved before that was kept.
+   */
+  subjectMasks?: true | { key: string; sky: boolean; done: number[] };
   /** Unity-world Y picked in the viewer as the floor: the COLMAP output's Y 0, whatever `output.origin` is. */
   floor?: number;
   /** Size of the last points3D export (after the point budget). */
   lastExport?: { points: number; voxelSize: number };
+};
+
+export type SubjectMaskResult = {
+  /** Cells the people take up. */
+  subject: number;
+  written: number;
+  /** Of those, the shots that look through the people, and how much of them that is on average. */
+  masked: number;
+  fraction: number;
+  /** Shots still without their mask, after a stop. */
+  left: number;
 };
 
 /** The frame was not taken at the requested pose (the camera had not moved yet, or ignored the move). */
@@ -646,6 +663,90 @@ export class Project {
     this.saveState();
     mkdirSync(join(this.root, "depth_m"), { recursive: true });
     await Bun.write(join(this.root, "depth_m", "scales.json"), this.scalesJson());
+  }
+
+  /** Whether masks/ depends on subject zones, or did and has to be put back. */
+  get needsSubjectMasks(): boolean {
+    return this.state.subjectMasks !== undefined || (this.state.zones ?? []).some(isSubjectZone);
+  }
+
+  /** The subject zones' volumes and the shots already added to them, kept so a new shot only adds itself. */
+  private subjects: { key: string; volumes: SubjectVolume[]; added: Set<number> } | null = null;
+
+  /**
+   * Writes masks/ PNGs: what later shots see through a subject zone's people is ignored (0),
+   * and the sky is 128 instead of 0 when sky masks are on (see combineMask). Without subject
+   * zones (any more), masks/ goes back to just the sky masks, or to nothing.
+   *
+   * Only shots without a mask for the current boxes get one, unless `all`. Later shots also
+   * show more of what was there anyway, so `all` can make the older masks tighter.
+   */
+  async writeSubjectMasks(all: boolean, signal: AbortSignal, onProgress?: Progress): Promise<SubjectMaskResult> {
+    const zones = (this.state.zones ?? []).filter(isSubjectZone);
+    const captures = [...this.state.captures];
+    const sky = this.state.settings.output.skyMask;
+    const result: SubjectMaskResult = { subject: 0, written: 0, masked: 0, fraction: 0, left: 0 };
+    if (zones.length === 0 && !sky) {
+      for (const c of captures) rmSync(join(this.root, "masks", `${frameName(c.id)}.png`), { force: true });
+      delete this.state.subjectMasks;
+      this.subjects = null;
+      this.saveState();
+      return result;
+    }
+    const key = JSON.stringify(zones.map((z) => [z.subjectUntil, z.center, z.size, z.rotation]));
+    const before = this.state.subjectMasks;
+    const ids = new Set(captures.map((c) => c.id));
+    const done = new Set(!all && typeof before === "object" && before.key === key && before.sky === sky ? before.done.filter((id) => ids.has(id)) : []);
+    const queue = captures.filter((c) => !done.has(c.id));
+    if (queue.length === 0) return result;
+
+    if (this.subjects?.key !== key || [...this.subjects.added].some((id) => !ids.has(id))) {
+      this.subjects = { key, volumes: zones.map((z) => new SubjectVolume(z)), added: new Set() };
+    }
+    const { volumes, added } = this.subjects;
+    const load = (c: CaptureRecord) => ({ width: c.width, height: c.height, depth: readDepthMeters(join(this.root, "depth_m"), frameName(c.id)) });
+    const unread = volumes.length ? captures.filter((c) => !added.has(c.id)) : [];
+    const total = unread.length + queue.length;
+    let progress = 0;
+    for (const c of unread) {
+      if (signal.aborted) break;
+      const frame = load(c);
+      for (const v of volumes) v.add(frame, c, c.id);
+      added.add(c.id);
+      onProgress?.(++progress, total);
+      await new Promise<void>((resolve) => setImmediate(resolve)); // the server keeps answering
+    }
+    let pixels = 0;
+    const worker = async () => {
+      while (!signal.aborted) {
+        const c = queue.shift();
+        if (!c) break;
+        const frame = load(c);
+        const ignored = new Uint8Array(frame.depth.length);
+        let count = 0;
+        for (const v of volumes) if (c.id > v.zone.subjectUntil) count += v.mark(frame, c, ignored);
+        const skyPixels = sky ? skyMask(frame.depth, c.width) : null;
+        await writeMask(this.root, frameName(c.id), c.width, c.height, !zones.length && skyPixels ? skyPixels : combineMask(skyPixels, ignored));
+        done.add(c.id);
+        result.written++;
+        if (count) result.masked++;
+        pixels += count / ignored.length;
+        onProgress?.(++progress, total);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: LOAD_CONCURRENCY }, worker));
+    } finally {
+      // Shots that were not reached, or failed, stay out of `done`, so the next run does them.
+      if (zones.length || done.size < captures.length) this.state.subjectMasks = { key, sky, done: [...done].sort((x, y) => x - y) };
+      else delete this.state.subjectMasks;
+      this.saveState();
+    }
+    result.subject = volumes.reduce((n, v) => n + v.count(), 0);
+    result.fraction = result.masked ? pixels / result.masked : 0;
+    result.left = captures.length - done.size;
+    return result;
   }
 
   /**

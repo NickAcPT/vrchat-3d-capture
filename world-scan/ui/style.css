@@ -122,6 +122,9 @@ summary { cursor: pointer; font-weight: 600; }
 .zone-grid > span:nth-child(4n + 1) { text-align: left; }
 #zones-details p.muted, #settings-form + p, details > p.muted { word-break: normal; }
 
+.zone-subject { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; font-size: 12px; }
+.zone-subject input[type="number"] { width: 64px; padding: 3px 6px; }
+.zone-subject button { padding: 3px 8px; }
 .zone { cursor: pointer; }
 .zone.selected { box-shadow: 0 0 0 1px #fff inset; }
 .gizmo-bar { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px; padding: 6px; max-width: calc(100% - 24px); background: rgba(24, 27, 32, 0.9); border: 1px solid var(--line); border-radius: 8px; }

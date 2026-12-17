@@ -5,6 +5,8 @@ import {
   decodeFrameMetadataStrip,
   decodeLidarFrame,
   extractMetadataStripRaw,
+  isLidarReadable,
+  LIDAR_MAX_AMBIGUOUS_FRACTION,
   lidarQuadrantIntrinsics,
   readRgb24,
   runOrThrow,
@@ -411,12 +413,12 @@ export class Project {
             "Is the camera free to move (not held, and accepting OSC poses)?",
         );
       }
-      if (result.ambiguousFraction > 0.5 || result.rejectedFraction > 0.5) {
+      if (!isLidarReadable(result.ambiguousFraction, result.rejectedFraction)) {
         // The worker kept the frame so it can be inspected (codebook strip bottom-left, depth top-right).
         const kept = rejectedPath;
         const pct = (v: number) => `${(v * 100).toFixed(0)}%`;
         const cause =
-          result.ambiguousFraction > 0.5
+          result.ambiguousFraction > LIDAR_MAX_AMBIGUOUS_FRACTION
             ? "the codebook colours are squeezed together, so post-processing (bloom, tonemapping, colour grading, " +
               "a world post-process volume) is distorting the Lidar output, or Lidar Mode is off"
             : "the depth quadrant doesn't match the codebook: Lidar Mode is off, or something is drawn over the " +

@@ -1703,6 +1703,19 @@ export type LidarFrame = {
   ambiguousFraction: number;
 };
 
+/**
+ * More merged codebook colours than this and it isn't a Lidar Mode frame. A world with strong
+ * colour grading merged 59% of them in frames whose depth still decoded (merged colours are
+ * told apart by their neighbours); in photos without Lidar Mode it is 95% or more.
+ */
+export const LIDAR_MAX_AMBIGUOUS_FRACTION = 0.8;
+const LIDAR_MAX_REJECTED_FRACTION = 0.5;
+
+/** Whether a decoded frame was a readable Lidar Mode one, from its fractions of merged codebook colours and unreadable pixels. */
+export function isLidarReadable(ambiguousFraction: number, rejectedFraction: number): boolean {
+  return ambiguousFraction <= LIDAR_MAX_AMBIGUOUS_FRACTION && rejectedFraction <= LIDAR_MAX_REJECTED_FRACTION;
+}
+
 export function assertLidarCaptureSize(width: number, height: number): void {
   const qw = Math.floor(width / 2);
   const qh = Math.floor(height / 2);

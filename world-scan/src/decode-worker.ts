@@ -5,6 +5,7 @@ declare const self: Worker;
 import {
   decodeFrameMetadataStrip,
   decodeLidarFrame,
+  isLidarReadable,
   STRIP_HEIGHT,
   STRIP_WIDTH,
   writeRawImage,
@@ -98,7 +99,7 @@ self.onmessage = async (event: MessageEvent<DecodeRequest>) => {
     }
     const frame = decodeLidarFrame(image);
     // Only write files for frames that look like Lidar Mode; the main thread decides the rest.
-    const looksLidar = frame.ambiguousFraction <= 0.5 && frame.rejectedPixels <= frame.depth.length * 0.5;
+    const looksLidar = isLidarReadable(frame.ambiguousFraction, frame.rejectedPixels / frame.depth.length);
     if (!looksLidar) writePng(rejectedPath, image);
     const { brackets: bracketFiles, hdrPath } = event.data;
     if (looksLidar && bracketFiles?.length && hdrPath) {

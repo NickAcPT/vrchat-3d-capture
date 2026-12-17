@@ -1,6 +1,6 @@
 // Finds who a capture is of (for orbit.ts): with the world hidden, a Lidar Mode photo
 // has depth only where there are avatars.
-import { decodeFrameMetadataStrip, decodeLidarFrame, lidarQuadrantIntrinsics, STRIP_HEIGHT, STRIP_WIDTH, type FrameMetadata, type RgbImage, type Vec3 } from "../extract-frames-to-colmap";
+import { decodeFrameMetadataStrip, decodeLidarFrame, isLidarReadable, lidarQuadrantIntrinsics, STRIP_HEIGHT, STRIP_WIDTH, type FrameMetadata, type RgbImage, type Vec3 } from "../extract-frames-to-colmap";
 import type { UserCameraPose } from "../capture-path-with-usercamera-pose";
 import { cameraToUnity, cellFromKey, cellKey, cellOf, DEG, unityForward } from "../world-scan/src/geometry";
 
@@ -80,8 +80,7 @@ export function probeView(image: RgbImage): { from: Vec3; surfaces: ProbePoint[]
     }
   }
   const { depth, ambiguousFraction, rejectedPixels } = decodeLidarFrame({ data: small, width: qw * 2, height: qh * 2 });
-  // Same test as world-scan's for a frame that isn't readable as Lidar Mode.
-  if (ambiguousFraction > 0.5 || rejectedPixels > depth.length * 0.5) throw new Error("Lidar Mode photos are unreadable here");
+  if (!isLidarReadable(ambiguousFraction, rejectedPixels / depth.length)) throw new Error("Lidar Mode photos are unreadable here");
 
   const { photoPos, photoRot, photoIntrinsics } = readMetadata(image);
   const k = lidarQuadrantIntrinsics(photoIntrinsics);

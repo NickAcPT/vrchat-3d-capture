@@ -19,6 +19,7 @@ import {
 import { decodePool } from "./decode-pool.ts";
 import { chooseNextStation, describeRejects, ZoneRules, type RejectStats } from "./explore.ts";
 import { unityForward } from "./geometry.ts";
+import { chooseLidarColours, getSoftColours, setSoftColours } from "./lidar-colours.ts";
 import { planViews, tourOrder, type AvoidView, type Fov, type PlannedView, type PlanStats } from "./parallax.ts";
 import type { Vec3 } from "./geometry.ts";
 import { panoramaOrientations, poseAt } from "./plan.ts";
@@ -134,12 +135,15 @@ export class Scanner {
     this.log(skipHideSelf ? "Camera Data HUD and Lidar Mode turned on (Hide Self left as it is)" : "Camera Data HUD, Lidar Mode and Hide Self turned on");
     await Bun.sleep(TOGGLE_SETTLE_MS);
     this.exposure = null;
+    const softColours = await getSoftColours();
     try {
+      if (softColours !== undefined) await chooseLidarColours(softColours, () => capture(startPose), (message) => this.log(message));
       return await body(startPose);
     } finally {
       try {
         await setPose(startPose);
         await restoreToggles(toggles.paths, toggles.previous);
+        if (softColours !== undefined) await setSoftColours(softColours);
         // (Set by shootPose while body ran; the cast undoes TS narrowing from the reset above.)
         const exposure = this.exposure as Scanner["exposure"];
         if (exposure && exposure.current !== exposure.base) await setExposure(exposure.base);

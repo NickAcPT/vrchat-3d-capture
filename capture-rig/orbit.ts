@@ -7,6 +7,7 @@ import { FLOOR_CLEARANCE_METERS, survey, Walls, type Spot } from "./walls";
 import { enableLidarToggles, findHudTogglePaths, getParameter, getPose, parsePam, restoreToggles, setParameter, setPose } from "../world-scan/src/api";
 import { decodePool } from "../world-scan/src/decode-pool";
 import { DEG, rotate, unityForward } from "../world-scan/src/geometry";
+import { chooseLidarColours, getSoftColours, setSoftColours } from "../world-scan/src/lidar-colours";
 import { Project } from "../world-scan/src/project";
 
 const CAMERA_OPEN_TIMEOUT_MILLISECONDS = 60_000;
@@ -386,12 +387,14 @@ export async function captureOrbit(
   const wasHidden = (await getParameter<unknown>(hideSelf!)) === true;
   const worldWasShown = (await getParameter<unknown>(SHOW_WORLD)) === true;
   const wasLevel = (await getParameter<unknown>(LEVEL_ROLL)) === true;
+  const softColours = await getSoftColours();
   const toggles = await enableLidarToggles(["hideSelf"]);
   try {
     if (!wasLevel) await setParameter(LEVEL_ROLL, true);
     if (wasHidden) await setParameter(hideSelf!, false);
     if (worldWasShown) await setParameter(SHOW_WORLD, false);
     await Bun.sleep(TOGGLE_SETTLE_MILLISECONDS);
+    if (softColours !== undefined) await chooseLidarColours(softColours, () => shootAt(startPose, signal, log), log);
     const player = await findPlayer(startPose, signal, log);
     subject = await findSubject((pose) => shootAt(pose, signal, log), startPose, chosenCenter, log);
     if (worldWasShown) {
@@ -447,6 +450,7 @@ export async function captureOrbit(
     // One failing must not keep the others from being put back.
     const restored = await Promise.allSettled([
       restoreToggles(toggles.paths, toggles.previous),
+      softColours === undefined ? undefined : setSoftColours(softColours),
       wasHidden ? setParameter(hideSelf!, true) : undefined,
       worldWasShown ? setParameter(SHOW_WORLD, true) : undefined,
       // In this order, or the pose would be levelled too.

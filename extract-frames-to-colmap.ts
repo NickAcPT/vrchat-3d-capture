@@ -1672,6 +1672,12 @@ class LidarBias {
   }
 }
 
+/** Fraction of a Lidar Mode frame's codebook colours that its post-processing merged, without decoding the rest. */
+export function lidarAmbiguousFraction(frame: RgbImage): number {
+  assertLidarCaptureSize(frame.width, frame.height);
+  return new LidarCodebook(frame).ambiguousFraction;
+}
+
 // Octahedral normal code -> OpenCV unit normal as bytes round((n + 1) / 2 * 255).
 function lidarNormalBytes(code: number, out: Buffer, at: number): void {
   let x = (Math.floor(code / (LIDAR_OCT_STEPS + 1)) / LIDAR_OCT_STEPS) * 2 - 1;

@@ -36,6 +36,9 @@ doesn't matter.
 - `Camera_Data_HUD/Lidar_Mode`
 - `Camera_Data_HUD/Hide_Self_in_Camera_(Local)`. With *Don't turn on Hide Self
   during jobs* (Settings → Avatar) it is left alone and the avatar doesn't need it.
+- `CameraDataHUD_SoftColours`, optional and in no menu: shows Lidar Mode in duller
+  colours. Where a world's colour grading merges some of the normal ones, a job
+  takes a photo with each at the start and uses the better.
 
 ## Jobs
 

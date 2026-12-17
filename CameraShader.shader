@@ -35,6 +35,9 @@
 //            extractor decodes each pixel by its nearest codebook colour.
 //            This undoes any per-pixel colour mapping (tonemapping, grading,
 //            tint, dithering), as long as it keeps the colours apart.
+//            With _LidarSoftColours the levels are shown in duller, darker colours
+//            (codebook and data alike), which strong grading merges fewer of.
+//            The extractor needs no telling: it reads them from the codebook.
 //   avatar root: world position of the avatar's root (the player's feet), in
 //            8x8 px cells from x = 136, y = 272 (bottom-left corner, y up).
 //            One float per row, 32 bits, highest first: x, y, z, then the
@@ -47,6 +50,7 @@ Shader "NickAc/CameraDataHUD"
     Properties
     {
         [Toggle] _LidarMode ("Lidar Mode (RGB / depth / normal quadrants)", Float) = 0
+        [Toggle] _LidarSoftColours ("Lidar Mode: soft colours (for worlds with strong colour grading)", Float) = 0
         _OffsetX    ("Offset X",        Float)  = 0.3
         _OffsetY    ("Offset Y",        Float)  = -0.2
         _OffsetZ    ("Depth (forward)", Float)  = 0.44
@@ -220,7 +224,7 @@ Shader "NickAc/CameraDataHUD"
             
             
             
-            float _OffsetX, _OffsetY, _OffsetZ, _Scale, _ShowDepthMap, _ShowNormalMap, _LidarMode, _AvatarRootY;
+            float _OffsetX, _OffsetY, _OffsetZ, _Scale, _ShowDepthMap, _ShowNormalMap, _LidarMode, _LidarSoftColours, _AvatarRootY;
 
             static const float kMetadataCellSizePx = 8.0;
             static const float kPayloadFloatCount = 11.0; // 3 floats for position + 4 for quaternion + 4 for fx/fy/cx/cy
@@ -304,8 +308,21 @@ Shader "NickAc/CameraDataHUD"
             // higher floor squeezes the levels that tonemapping compresses at
             // the top. 16 measured best on a real graded world.
             static const float kLidarLevelFloor = 16.0;
+            // Soft colours: grading that brightens clips the top of the range, and
+            // more saturation clips strong colours at both ends. So these stop at
+            // 220 and have 60% of the saturation. In a world that merged 59% of the
+            // normal colours, 5% of these merged (simulated). Without grading the
+            // normal ones are better: they are further apart.
+            static const float kLidarSoftCeiling = 220.0;
+            static const float kLidarSoftSaturation = 0.6;
             float3 LidarLevelsToOutput(uint3 levels)
             {
+                if (_LidarSoftColours >= 0.5)
+                {
+                    float3 v = kLidarLevelFloor + (float3)levels * ((kLidarSoftCeiling - kLidarLevelFloor) / 31.0);
+                    float grey = (v.r + v.g + v.b) / 3.0;
+                    return LidarBytesToOutput((uint3)round(grey + (v - grey) * kLidarSoftSaturation));
+                }
                 return LidarBytesToOutput((uint3)round(kLidarLevelFloor + (float3)levels * ((255.0 - kLidarLevelFloor) / 31.0)));
             }
 

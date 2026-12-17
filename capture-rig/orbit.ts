@@ -2,8 +2,8 @@
 // saved as a world-scan project (opens in world-scan's UI, same files as its scans).
 import { decodeLidarAvatarRoot, type FrameMetadata, type RgbImage, type Vec3 } from "../extract-frames-to-colmap";
 import { captureBulk, type UserCameraPose } from "../capture-path-with-usercamera-pose";
-import { findSubject, LOOK_DOWN_DEGREES, probePoints, readMetadata, type Subject } from "./subject";
-import { Walls, type Spot } from "./walls";
+import { findSubject, LOOK_DOWN_DEGREES, probePoints, probeView, readMetadata, type Subject } from "./subject";
+import { FLOOR_CLEARANCE_METERS, survey, Walls, type Spot } from "./walls";
 import { enableLidarToggles, findHudTogglePaths, getParameter, getPose, parsePam, restoreToggles, setParameter, setPose } from "../world-scan/src/api";
 import { decodePool } from "../world-scan/src/decode-pool";
 import { DEG, rotate, unityForward } from "../world-scan/src/geometry";
@@ -15,6 +15,9 @@ const CAMERA_MOVE_TIMEOUT_MILLISECONDS = 3000;
 
 /** Shooting stops after this long with whatever it has. The toggles before it take 0.7 s more. */
 const MAX_SHOOTING_MILLISECONDS = 4200;
+/** Then, this long at most goes to the poses that repeated photos took the place of. */
+const MAX_RETAKING_MILLISECONDS = 1500;
+const RETAKE_ROUNDS = 3;
 const TOGGLE_SETTLE_MILLISECONDS = 600; // as in world-scan
 
 /** The camera's own switch for the world; avatars stay in view without it. */
@@ -65,15 +68,11 @@ const PASSES = 2;
 const HALF_VIEW_HEIGHT = 0.4375;
 const HALF_VIEW_WIDTH = 0.778;
 
-/** Photos looking around for walls: each sees 76 degrees, so neighbours overlap. */
-const SURVEY_PHOTOS = 6;
 const SURVEY_TIMEOUT_MILLISECONDS = 1000;
 /** Poses this alike would be the same photo twice, once walls have pushed them together. */
 const SAME_SPOT_METERS = 0.15;
 const SAME_SPOT_DEGREES = 10;
 
-/** The lowest photos are this far above the floor (metres), so the camera isn't in it. */
-const FLOOR_CLEARANCE = 0.1;
 /** Photos are at least this far from the subject's side (metres). */
 const MIN_GAP_METERS = 0.3;
 /** Avatars whose feet are this close to the height of the player's are on the same floor. */
@@ -99,7 +98,7 @@ function sameSpot(a: UserCameraPose, b: UserCameraPose): boolean {
 
 /**
  * The photos to take, in order. `distance` is the camera's, from the subject's middle. Where
- * `walls` are in the way, photos are taken from in front of them, or not at all.
+ * `walls` are in the way, or might be, photos are taken from in front of them, or not at all.
  */
 export function subjectPoses(subject: Subject, distance: number, walls?: Walls): UserCameraPose[] {
   const { halfWidth, bottom, top } = subject;
@@ -109,7 +108,7 @@ export function subjectPoses(subject: Subject, distance: number, walls?: Walls):
     const poses = RINGS.flatMap(({ gap, height, aim, count }, ring) => {
       const wanted = gap === "camera" ? distance : Math.min(distance, halfWidth + gap * fit);
       const radius = Math.max(wanted, halfWidth + MIN_GAP_METERS);
-      const up = Math.max(FLOOR_CLEARANCE, height * size);
+      const up = Math.max(FLOOR_CLEARANCE_METERS, height * size);
       return Array.from({ length: count }, (_, i): UserCameraPose | null => {
         const yaw = (((i + turn + ring * RING_TURN) / count) * 360) % 360;
         const spot = walls ? walls.place(yaw, { radius, up }, aim * size) : { radius, up };
@@ -125,27 +124,32 @@ export function subjectPoses(subject: Subject, distance: number, walls?: Walls):
 }
 
 /**
- * Looks around for walls from the edge of the subject, across it: the HUD is on the player's
- * avatar, so that has to be in view. Starts on the camera's side, where there is room, and each
- * photo is taken from in front of the walls found by the ones before it.
+ * Looks around for where the cameras in `ideal` can go. `player` is where the player stands, and
+ * null when unknown.
  */
-async function findWalls(subject: Subject, camera: Vec3, signal: AbortSignal, log: (message: string) => void): Promise<Walls> {
-  const walls = new Walls(subject);
-  const middle = (subject.top - subject.bottom) / 2;
-  const start = Math.atan2(subject.x - camera.x, subject.z - camera.z) / DEG;
-  let failed = 0;
-  for (const turn of Array.from({ length: SURVEY_PHOTOS }, (_, i) => (i % 2) * 180 + (i >> 1) * (360 / SURVEY_PHOTOS))) {
-    const yaw = (start + turn + 360) % 360;
-    const spot = walls.place(yaw, { radius: subject.halfWidth + MIN_GAP_METERS, up: middle }, middle);
-    const image = spot && (await shootAt(poseAt(subject, yaw, spot, middle), signal, () => {}, SURVEY_TIMEOUT_MILLISECONDS));
+async function findWalls(
+  subject: Subject,
+  startPose: UserCameraPose,
+  ideal: readonly UserCameraPose[],
+  player: Vec3 | null,
+  signal: AbortSignal,
+  log: (message: string) => void,
+): Promise<Walls> {
+  const wanted = ideal.map(([x, y, z]) => ({ x, y, z }));
+  const reach = Math.max(...wanted.map((p) => Math.hypot(p.x - subject.x, p.z - subject.z)));
+  const walls = new Walls(subject, reach, Math.max(...wanted.map((p) => p.y)) - subject.bottom);
+  const waist = player && { ...player, y: player.y + (await getParameter<number>("/avatar/eyeheight")) / 2 };
+  const { photos, failed, unseen } = await survey(walls, subject, startPose, wanted, waist, async (pose) => {
+    const image = await shootAt(pose, signal, () => {}, SURVEY_TIMEOUT_MILLISECONDS);
     try {
-      if (!image) throw new Error("no photo");
-      walls.add(probePoints(image));
+      return image && probeView(image);
     } catch {
-      failed++;
+      return null; // not readable as Lidar Mode
     }
-  }
-  if (failed) log(`${failed} of the ${SURVEY_PHOTOS} photos looking for walls failed: the camera could still go through some`);
+  });
+  if (photos === 0) throw new Error("could not look around for walls: all the photos for it failed");
+  if (failed) log(`${failed} of the ${photos + failed} photos looking for walls failed`);
+  if (unseen) log(`Could not see ${unseen} of the ${wanted.length} places for the camera: keeping it out of there`);
   return walls;
 }
 
@@ -236,6 +240,44 @@ export function matchPoses<T extends { pose: UserCameraPose }>(
     taken.add(pose);
     return [{ ...photo, pose }];
   });
+}
+
+/**
+ * Shoots those of `poses` again that none of `photos` was taken at, and returns the photos that
+ * now were. They can be late like the first ones, which leaves out others, so this goes on for a
+ * few rounds, until `done`. Poses that have no HUD in view are among them, and fail again.
+ */
+export async function retakeLost<T extends { pose: UserCameraPose }>(
+  photos: readonly T[],
+  poses: readonly UserCameraPose[],
+  metadata: (photo: T) => FrameMetadata,
+  shoot: (poses: readonly UserCameraPose[]) => AsyncIterable<T>,
+  done: () => boolean,
+): Promise<T[]> {
+  const lost = new Set(poses);
+  const find = (photo: T): UserCameraPose | undefined => {
+    try {
+      const meta = metadata(photo);
+      return [...lost].find((pose) => isTakenAt(meta, pose));
+    } catch {
+      return undefined; // no readable HUD in it
+    }
+  };
+  for (const photo of photos) lost.delete(find(photo)!);
+  const retaken: T[] = [];
+  for (let round = 0; round < RETAKE_ROUNDS && lost.size > 0 && !done(); round++) {
+    const before = lost.size;
+    for await (const photo of shoot([...lost])) {
+      const pose = find(photo);
+      if (pose !== undefined) {
+        lost.delete(pose);
+        retaken.push({ ...photo, pose });
+      }
+      if (done()) break;
+    }
+    if (lost.size === before) break;
+  }
+  return retaken;
 }
 
 /**
@@ -336,7 +378,8 @@ export async function captureOrbit(
   const started = performance.now();
   let subject: Subject | null = null;
   let poses: UserCameraPose[] = [];
-  const photos: Photo[] = [];
+  let photos: Photo[] = [];
+  const metadata = ({ pam }: Photo): FrameMetadata => readMetadata(parsePam(pam));
 
   // Unlike world-scan, the avatar stays visible: it can be what is being scanned.
   const { hideSelf } = await findHudTogglePaths(["hideSelf"]);
@@ -367,8 +410,8 @@ export async function captureOrbit(
       `Capturing at ${distance.toFixed(2)} m around ${who}: ${(subject.halfWidth * 2).toFixed(2)} m wide, ` +
         `${(subject.top - subject.bottom).toFixed(2)} m tall at ${subject.x.toFixed(2)}, ${subject.bottom.toFixed(2)}, ${subject.z.toFixed(2)}`,
     );
-    const walls = await findWalls(subject, camera, signal, log);
     const ideal = subjectPoses(subject, distance);
+    const walls = await findWalls(subject, startPose, ideal, player, signal, log);
     poses = subjectPoses(subject, distance, walls);
     const moved = poses.filter((pose) => !ideal.some((other) => other.every((v, i) => v === pose[i]))).length;
     if (moved || poses.length < ideal.length) log(`Walls: moved ${moved} of ${ideal.length} photos out of them, left out ${ideal.length - poses.length}`);
@@ -378,10 +421,27 @@ export async function captureOrbit(
     const roll = rollDegrees(readMetadata(first));
     if (Math.abs(roll) > LEVEL_TOLERANCE_DEGREES) log(`The photos are tilted by ${roll.toFixed(1)} degrees: Auto Level Roll did not level the camera`);
 
+    const shoot = async function* (wanted: readonly UserCameraPose[]): AsyncGenerator<Photo> {
+      for await (const frame of captureBulk(wanted, "pam")) yield { pam: frame.image, pose: wanted[frame.index]! };
+    };
     const deadline = performance.now() + MAX_SHOOTING_MILLISECONDS;
-    for await (const frame of captureBulk(poses, "pam")) {
-      photos.push({ pam: frame.image, pose: poses[frame.index]! });
+    for await (const photo of shoot(poses)) {
+      photos.push(photo);
       if (signal.aborted || performance.now() > deadline) break;
+    }
+    const reached = poses.slice(0, photos.length); // the rest had no time, rather than being lost
+    const shot = photos.length;
+    photos = matchPoses(photos, poses, metadata);
+    const repeats = shot - photos.length;
+    if (repeats) {
+      const retakeDeadline = performance.now() + MAX_RETAKING_MILLISECONDS;
+      try {
+        const retaken = await retakeLost(photos, reached, metadata, shoot, () => signal.aborted || performance.now() > retakeDeadline);
+        photos.push(...retaken);
+        log(`${repeats} photos were repeats (something moved before the camera did); took ${retaken.length} more of places they left out`);
+      } catch (error) {
+        log(`${repeats} photos were repeats, and retaking failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   } finally {
     // One failing must not keep the others from being put back.
@@ -397,10 +457,7 @@ export async function captureOrbit(
   if (subject === null || photos.length === 0) throw new Error("No photos were taken");
   log(`Shot ${photos.length} photos in ${((performance.now() - started) / 1000).toFixed(1)} s, saving...`);
   const center = { x: subject.x, y: (subject.bottom + subject.top) / 2, z: subject.z };
-  const matched = matchPoses(photos, poses, ({ pam }) => readMetadata(parsePam(pam)));
-  const repeats = photos.length - matched.length;
-  if (repeats) log(`Left out ${repeats} repeated photos`);
-  return { saved: save(matched, center, subject.bottom, log) };
+  return { saved: save(photos, center, subject.bottom, log) };
 }
 
 async function save(photos: Photo[], center: Vec3, floorY: number, log: (message: string) => void): Promise<void> {

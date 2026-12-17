@@ -49,11 +49,19 @@ export function readMetadata({ data, width, height }: RgbImage): FrameMetadata {
 
 type ProbePoint = Vec3 & { offAxis: number };
 
+/** How far off the points of directions with nothing in them are put. */
+const SKY_METERS = 50;
+
 /**
  * World positions of the surfaces in a photo, from every `step`th pixel: a full 4K frame takes
  * 0.6 s to decode. The smaller frame keeps the strip and codebook (bottom left) as they are.
  */
 export function probePoints(image: RgbImage): ProbePoint[] {
+  return probeView(image).surfaces;
+}
+
+/** `probePoints`, with where the photo was taken and which directions have nothing in them. */
+export function probeView(image: RgbImage): { from: Vec3; surfaces: ProbePoint[]; sky: Vec3[] } {
   const { width, height, data } = image;
   const fullWidth = width >> 1;
   const fullHeight = height >> 1;
@@ -77,15 +85,17 @@ export function probePoints(image: RgbImage): ProbePoint[] {
 
   const { photoPos, photoRot, photoIntrinsics } = readMetadata(image);
   const k = lidarQuadrantIntrinsics(photoIntrinsics);
-  const points: ProbePoint[] = [];
+  const surfaces: ProbePoint[] = [];
+  const sky: Vec3[] = [];
   for (let i = 0; i < depth.length; i++) {
     const z = depth[i]!;
-    if (!Number.isFinite(z)) continue;
+    if (Number.isNaN(z)) continue; // unreadable
     const x = ((i % qw) * step + 0.5 - k.cx) / k.fx;
     const y = (Math.floor(i / qw) * step + 0.5 - k.cy) / k.fy;
-    points.push({ ...cameraToUnity(photoPos, photoRot, { x: x * z, y: y * z, z }), offAxis: Math.hypot(x, y) });
+    if (z === Infinity) sky.push(cameraToUnity(photoPos, photoRot, { x: x * SKY_METERS, y: y * SKY_METERS, z: SKY_METERS }));
+    else surfaces.push({ ...cameraToUnity(photoPos, photoRot, { x: x * z, y: y * z, z }), offAxis: Math.hypot(x, y) });
   }
-  return points;
+  return { from: photoPos, surfaces, sky };
 }
 
 /** Ground cells with someone in them that are connected to the one nearest `target`. */

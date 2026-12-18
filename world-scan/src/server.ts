@@ -240,8 +240,11 @@ const server = Bun.serve({
           if (!Array.isArray(body)) throw new Error("Send an array of zones");
           const subjects = () => (p.state.zones ?? []).filter(isSubjectZone).map((z) => `${z.id}:${z.subjectUntil}:${z.subjectMoved === true}`).join();
           const before = subjects();
+          const included = () => JSON.stringify((p.state.zones ?? []).filter((z) => z.mode === "include"));
+          const includedBefore = included();
           p.state.zones = body.map(parseZone);
           p.saveState();
+          if (included() !== includedBefore) scanner.logRoi(p.writeRoi());
           // Moving a box doesn't redo the masks each time: the button does, and so does the next capture.
           if (subjects() !== before && p.state.captures.length && (!scanner.job || scanner.job.kind === "masks")) scanner.runMasks(p);
           return Response.json({ zones: p.state.zones });

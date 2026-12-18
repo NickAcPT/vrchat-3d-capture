@@ -23,6 +23,7 @@ import { DEG, length, rotate, sub, unityForward, type Quat, type Vec3 } from "./
 import { compressDepthMetersFile, DEFAULT_OUTPUT_SETTINGS, DEPTH_SCALES_NOTE, depthMetersFiles, readDepthMeters, rewriteDepthOutputs, skyMask, writeMask, type DepthScaleEntry, type OutputSettings } from "./outputs.ts";
 import { addShot, combineMask, ignoredPixels, isSubjectZone, SubjectVolume } from "./subject-mask.ts";
 import { DEFAULT_PANORAMA_SETTINGS, type PanoramaSettings } from "./plan.ts";
+import { writeRoi, type RoiResult } from "./roi.ts";
 import { DEFAULT_SKYBOX_SETTINGS, type SkyboxSettings } from "./skybox.ts";
 import {
   DEFAULT_CLOUD_SETTINGS,
@@ -862,7 +863,7 @@ export class Project {
   }
 
   /** Writes cameras.txt, images.txt, points3D.txt/.ply and the side files, like extract-frames-to-colmap.ts. */
-  async writeColmap(): Promise<{ images: number; points: number; voxelSize: number; fullPoints: number; origin: string }> {
+  async writeColmap(): Promise<{ images: number; points: number; voxelSize: number; fullPoints: number; origin: string; roi: RoiResult }> {
     const { offset, floor } = this.centerOffset();
     const toColmap = (p: Vec3): Vec3 => ({ x: p.x - offset.x, y: -(p.y - offset.y), z: p.z - offset.z });
 
@@ -937,6 +938,7 @@ export class Project {
     this.state.lastExport = { points: exported.size, voxelSize: exported.voxelSize };
     this.state.originOffset = offset;
     this.saveState();
+    const roi = this.writeRoi();
     const mode = this.state.settings.output.origin;
     const at = `Unity (${[offset.x, offset.y, offset.z].map((v) => v.toFixed(3)).join(", ")})`;
     const origin =
@@ -949,7 +951,16 @@ export class Project {
             : floor === null
               ? `origin: first shot; no floor found under it, so its camera height is Y 0 = ${at}`
               : `origin: first shot, floor under it at Y 0 (${((this.state.captures[0]!.photoPos.y - offset.y) * 100).toFixed(0)} cm below the camera) = ${at}`;
-    return { images: this.state.captures.length, points: exported.size, voxelSize: exported.voxelSize, fullPoints: this.cloud.size, origin };
+    return { images: this.state.captures.length, points: exported.size, voxelSize: exported.voxelSize, fullPoints: this.cloud.size, origin, roi };
+  }
+
+  /**
+   * Writes the include zones as a Spirula region of interest (see roi.ts), in the last
+   * export's frame. Before the first export there is no frame yet: the export writes it.
+   */
+  writeRoi(): RoiResult {
+    if (!this.state.originOffset || !existsSync(join(this.root, "images.txt"))) return "none";
+    return writeRoi(this.root, this.state.zones ?? [], this.state.originOffset);
   }
 
   /**

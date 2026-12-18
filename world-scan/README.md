@@ -157,6 +157,22 @@ it. Where boxes overlap, a click picks the smallest; click again to cycle.
 Zones are saved per project when you let go, and re-read before every station,
 so you can change them during a run.
 
+### Region of interest for Spirula
+
+*Only explore here* boxes are also written to `roi/world-scan.json`, which Spirula
+Studio reads as a region of interest: it spends its splats inside the region and
+masks what the images show outside it. Several boxes make one region. *Keep out*
+boxes are not cut from it, since they only limit where the camera goes.
+
+The file follows the boxes as you edit them and is rewritten with the COLMAP
+files. For a scan made before this, run `bun src/cli.ts roi <slug>`.
+
+Spirula trains with the first file in `roi/` by name, so a region you draw there
+as `region.json` is used instead of this one. Choose another in its training
+options, or pass `--roi-region world-scan`, or `--roi-region off` for the whole
+scene. If you edit `world-scan.json` in Spirula, world-scan leaves it alone from
+then on; delete it to get the boxes back.
+
 ### People who have left
 
 For adding the empty world to a scan of people, such as one from the capture rig.
@@ -268,6 +284,7 @@ skipped.
 | `masks/frame_NNNNNN.png` | *Sky masks*: 8-bit, black where depth is infinite (no surface), white elsewhere. With a people box the levels differ; see *People who have left*. Unreadable pixels take the nearest readable one, as in `make-depth-masks.py`. |
 | `cameras.txt`, `images.txt` | COLMAP, same conventions as the extractor. *COLMAP origin* sets (0, 0, 0); see below. Changing it rewrites the COLMAP files, and the log says where the origin ended up. |
 | `points3D.txt`, `points3D.ply` | Voxel-averaged cloud from all depth maps. The PLY has normals. |
+| `roi/world-scan.json` | Spirula's region of interest, from the *Only explore here* boxes; see *Explore zones*. Only with such a box. |
 | `<slug>.decoded.json` | Per-frame poses. |
 | `skybox-equirectangular.png`, `skybox/` | *Skybox*: the stitched panorama (8-bit sRGB PNG) and the 14 faces it was made from. |
 | `world-scan.json`, `.world-scan/` | Project state, and cloud and space-map snapshots. |

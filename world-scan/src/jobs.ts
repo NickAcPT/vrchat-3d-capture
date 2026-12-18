@@ -25,6 +25,7 @@ import type { Vec3 } from "./geometry.ts";
 import { panoramaOrientations, poseAt } from "./plan.ts";
 import { SKYBOX_CAMERA_PARAMETERS, SKYBOX_FACES, stitchEquirect, type SkyboxFace } from "./skybox.ts";
 import { BadFrameError, HudMissingError, normalizeBrackets, Project, StaleFrameError, type ExposureBracket, type StationKind } from "./project.ts";
+import { ROI_FILE, type RoiResult } from "./roi.ts";
 
 export type JobKind = "360" | "single" | "explore" | "rebuild" | "delete" | "depths" | "export" | "skybox" | "masks";
 
@@ -396,9 +397,17 @@ export class Scanner {
 
   private async finish(project: Project): Promise<void> {
     this.update({ message: "Writing COLMAP workspace" });
-    const { images, points, voxelSize, fullPoints, origin } = await project.writeColmap();
+    const { images, points, voxelSize, fullPoints, origin, roi } = await project.writeColmap();
     const merged = points < fullPoints ? ` (merged from ${fullPoints.toLocaleString()} at ${(voxelSize * 100).toFixed(1)} cm spacing to fit the point budget)` : "";
     this.log(`Wrote ${images} images and ${points.toLocaleString()} points${merged} to ${project.root}; ${origin}`);
+    this.logRoi(roi);
+  }
+
+  /** Says what happened to the Spirula region (roi.ts), when anything did. */
+  logRoi(result: RoiResult): void {
+    if (result === "written") this.log(`Wrote the "only explore here" boxes to ${ROI_FILE}, for Spirula's region of interest`);
+    else if (result === "removed") this.log(`No "only explore here" boxes left: removed ${ROI_FILE}`);
+    else if (result === "kept") this.log(`${ROI_FILE} was edited outside world-scan, so it was left as it is; delete it to get the boxes again`, "warn");
   }
 
   // --- jobs -----------------------------------------------------------------------

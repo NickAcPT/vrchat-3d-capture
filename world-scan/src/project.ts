@@ -434,13 +434,13 @@ export class Project {
 
   /** How well the surfaces have been photographed; worked out again only when something it depends on changed. */
   coverage(): Coverage {
-    const { viewHeights, maxRadius, viewDistance } = this.state.settings.explore;
+    const { viewHeights, maxRadius, viewDistance, clearance } = this.state.settings.explore;
     const zones = this.state.zones ?? [];
     const anchors = this.anchorPositions();
-    const key = JSON.stringify([this.space.revision, viewHeights, maxRadius, viewDistance, zones, anchors]);
+    const key = JSON.stringify([this.space.revision, viewHeights, maxRadius, viewDistance, clearance, zones, anchors]);
     if (this.coverageCache?.space !== this.space || this.coverageCache.key !== key) {
       const origin = this.stationPositions()[0] ?? { x: 0, y: 0, z: 0 };
-      this.coverageCache = { space: this.space, key, coverage: new Coverage(this.space, anchors, origin, { viewHeights, maxRadius, viewDistance }, zones) };
+      this.coverageCache = { space: this.space, key, coverage: new Coverage(this.space, anchors, origin, { viewHeights, maxRadius, viewDistance, clearance }, zones) };
     }
     return this.coverageCache.coverage;
   }

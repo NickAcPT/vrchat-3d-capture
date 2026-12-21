@@ -104,9 +104,12 @@ Each round:
    station), with a seen floor under every cell of the way, no lower than the
    highest *Camera heights above floor*. Space seen out of a window or over
    an edge into the world's void has no floor, so it is never planned into.
+   With an *Only explore here* box, no floor is needed: the camera may fly
+   anywhere in the box that is connected to a station in it, such as up beside a
+   tall building's walls. Half of the spots are then picked in the air.
    Reachable space is recomputed each round from the latest map; planned shots
    don't extend it themselves.
-2. It lifts each spot to every *Camera heights above floor* (0.4, 1.0, 1.6
+2. It lifts each spot over a floor to every *Camera heights above floor* (0.4, 1.0, 1.6
    and 2.3 m), staying *Clearance from surfaces* below any ceiling seen within
    that distance.
 3. From each, it traces about 800 rays and picks the direction whose view sees
@@ -144,9 +147,10 @@ up to *Track viewing angles within* (5 m) away. It takes fewer shots when the
 spot has no new directions left, and plans again for shots that failed. The log
 says how many directions the spot was seen from before and after.
 
-The camera only goes where Parallax Explore would: free space with a seen floor,
-connected to a 360 or single photo you placed. If it can't reach the spot, take
-one of those nearby first. Zones apply too.
+The camera only goes where Parallax Explore would: free space connected to a 360
+or single photo you placed, over a seen floor or inside an *Only explore here*
+box. If it can't reach the spot, take one of those nearby first, or draw a box
+around something high up. *Keep out* boxes apply too.
 
 ## Coverage
 
@@ -158,7 +162,9 @@ from, within *Track viewing angles within* (5 m):
 - yellow: about half of what it needs;
 - green: at least *Directions a surface needs* (5);
 - grey: not counted, because it is outside the *Only explore here* boxes, inside
-  a *Keep out* box, or too far from anywhere the camera can go.
+  a *Keep out* box, or because it was seen from one direction at most and
+  Parallax Explore has nowhere to see it from (too far, or something is in the
+  way). A box around it, or a 360 nearby, can change that.
 
 The legend and the project's stats give the share of surfaces seen from 3 or
 more directions. The view updates while a job runs; the stats do so only while
@@ -169,7 +175,7 @@ the view is on. Surfaces no shot has seen have no points, so they don't show.
 Optional boxes:
 
 - **Only explore here**: Explore's stations, and what counts as unexplored, stay
-  inside these.
+  inside these. Parallax Explore needs no floor in them, so the camera can fly.
 - **Keep out**: these act as walls. No stations, paths or gain rays go through
   them.
 

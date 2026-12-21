@@ -87,6 +87,56 @@ test("explore goes for the weakest surfaces first", () => {
   expect(towardsWeak.length).toBeGreaterThanOrEqual(8);
 });
 
+/** Open air 10 m high over a floor, with a wall across it at z 2.1. */
+function tower(): SpaceMap {
+  const map = new SpaceMap(CELL);
+  const c = (i: number) => (i + 0.5) * CELL;
+  for (let ix = -20; ix < 20; ix++) {
+    for (let iz = -20; iz < 20; iz++) {
+      for (let iy = 0; iy < 50; iy++) {
+        const p = { x: c(ix), y: c(iy), z: c(iz) };
+        if (iy === 0 || iz === 10) map.addOccupied(p);
+        else map.addFree(p);
+      }
+    }
+  }
+  return map;
+}
+const high: Vec3 = { x: 0.1, y: 8.9, z: 2.1 };
+const around: Zone = { id: 1, mode: "include", center: { x: 0, y: 5, z: 0 }, size: { x: 7.9, y: 9.9, z: 7.9 } };
+
+test("the camera flies only inside an explore box", () => {
+  const map = tower();
+  // The floor is done, so only the wall is left to shoot.
+  for (const key of map.occupied.keys()) if (cellFromKey(key).iy === 0) map.views.set(key, (1 << 26) - 1);
+  const plan = (zones: Zone[], target?: PlanTarget) => planViews(map, START, [START], FOV, settings, zones, [], 1, undefined, target);
+  const low = plan([]);
+  expect(low.length).toBe(10);
+  expect(Math.max(...low.map((v) => v.position.y))).toBeLessThan(2.8);
+  const flown = plan([around]);
+  expect(Math.max(...flown.map((v) => v.position.y))).toBeGreaterThan(5);
+  // Still in the box, and still on the start's side of the wall.
+  for (const { position: p } of flown) expect(p.y < 9.95 && Math.abs(p.x) < 3.95 && p.z > -3.95 && p.z < 2).toBe(true);
+  const target: PlanTarget = { center: high, radius: 1 };
+  expect(plan([], target)).toEqual([]);
+  expect(plan([around], target).length).toBeGreaterThan(0);
+});
+
+test("a weak surface counts only when the camera can get a view of it", () => {
+  const map = tower();
+  const level = (zones: Zone[], p: Vec3) => new Coverage(map, [START], START, settings, zones).directions(p);
+  expect(level([], { ...high, y: 1.5 })).toBe(0);
+  expect(level([], high)).toBe(NOT_COUNTED); // too high up without a box
+  expect(level([around], high)).toBe(0);
+  // Close to the camera, but behind the wall.
+  const behind: Vec3 = { x: 0.1, y: 1.5, z: 2.9 };
+  map.addOccupied(behind);
+  expect(level([around], behind)).toBe(NOT_COUNTED);
+  // Seen from two directions, it counts wherever it is.
+  map.views.set(map.key(behind), 0b11);
+  expect(level([around], behind)).toBe(2);
+});
+
 test("a spot nothing can reach, or already seen from everywhere, gets no shots", () => {
   const map = room();
   const plan = (center: Vec3) => planViews(map, START, [START], FOV, settings, [], [], 1, undefined, { center, radius: 1 });

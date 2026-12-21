@@ -591,7 +591,7 @@ export class Scanner {
       if (!plan.length) {
         this.log(
           stats.reachable === 0
-            ? "Parallax explore: no reachable space (no seen floor within the highest view height under any station); nothing to plan"
+            ? `Parallax explore: no reachable space (${noSpace(project)}); nothing to plan`
             : `Parallax explore finished: no shot adds ${settings.minShotGain} gain (best ${stats.bestGain.toFixed(0)}, ` +
                 `${stats.candidates} spots in ${stats.reachable.toLocaleString()} reachable cells)`,
         );
@@ -651,9 +651,9 @@ export class Scanner {
       if (!views.length) {
         throw new Error(
           stats.reachable === 0
-            ? "Can't plan shots: no floor has been seen under any 360° or single photo you placed. Take a 360° near the spot first"
+            ? `Can't plan shots: ${noSpace(project)}. Take a 360° near the spot first`
             : stats.candidates === 0
-              ? `Can't reach the spot at ${at}: there is no known free space with a floor under it within ${project.state.settings.explore.viewDistance} m. Take a 360° or a single photo near it first`
+              ? `Can't reach the spot at ${at}: there is nowhere the camera may go within ${project.state.settings.explore.viewDistance} m that is known to be free. Draw an Explore here box around it if it is high up, or take a 360° or a single photo near it first`
               : `Nothing to add at ${at}: it has been seen from every direction the camera can reach`,
         );
       }
@@ -876,4 +876,11 @@ function photoFov(shot: Pick<CaptureRecord, "width" | "height" | "k">): Fov {
 
 function seconds(since: number): string {
   return `${((performance.now() - since) / 1000).toFixed(1)} s`;
+}
+
+/** Why the planner found nowhere the camera may go. */
+function noSpace(project: Project): string {
+  return (project.state.zones ?? []).some((z) => z.mode === "include")
+    ? "no 360° or single photo you placed is in free space inside an Explore here box"
+    : "no floor has been seen close under any 360° or single photo you placed";
 }

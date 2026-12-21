@@ -499,7 +499,7 @@ function renderSpot(): void {
   spotMarker.children.slice(1).forEach((o) => o.scale.setScalar(radius));
   const n = directionsAt(spot);
   const seen =
-    n === null ? "" : n === NOT_COUNTED ? " · outside your boxes, or out of the camera's reach" : n === 0 ? " · not seen up close yet" : ` · seen from ${n} direction${n === 1 ? "" : "s"}`;
+    n === null ? "" : n === NOT_COUNTED ? " · outside your boxes, or where the camera can't get a view of it" : n === 0 ? " · not seen up close yet" : ` · seen from ${n} direction${n === 1 ? "" : "s"}`;
   $("spot-label").textContent = `Spot (${spot.x.toFixed(2)}, ${spot.y.toFixed(2)}, ${spot.z.toFixed(2)})${seen}`;
   updateButtons();
 }

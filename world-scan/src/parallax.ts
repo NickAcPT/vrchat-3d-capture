@@ -10,9 +10,11 @@
 //
 //  1. Candidate spots are sampled at random from reachable space (see
 //     reachableSpace: seen-free space connected to where the camera has
-//     been, over a seen floor), anywhere in it rather than next to existing
-//     stations, then lifted to each of viewHeights above that floor, clamped
-//     below the ceiling. Every candidate is clear of surfaces and keep-out zones.
+//     been, over a seen floor or inside an "only explore here" box), anywhere
+//     in it rather than next to existing stations, then lifted to each of
+//     viewHeights above that floor, clamped below the ceiling (with no floor
+//     in range, it stays where it is). Every candidate is clear of surfaces
+//     and keep-out zones.
 //  2. From each spot, rays in ~800 directions are cast through the space
 //     map. A ray is worth:
 //       - 1 per unknown cell it passes (finding new space), and
@@ -101,7 +103,7 @@ function directionWeight(directions: number, targetViews: number): number {
  * is as likely to be behind a surface that hasn't been seen yet (or a wall
  * seen only in patches, with the void outside it) as to be visible.
  */
-const UNKNOWN_RUN = 1.0;
+export const UNKNOWN_RUN = 1.0;
 /** A failed view blocks directions within this angle from spots within AVOID_RADIUS. */
 const AVOID_COS = Math.cos(35 * DEG);
 const AVOID_RADIUS = 0.75;
@@ -110,18 +112,20 @@ const MIN_TARGET_DISTANCE = 0.8;
 /** Steepest pitch used to point at a target: straight up / down leaves the yaw undefined. */
 const MAX_TARGET_PITCH = 85;
 
-const RAYS: Vec3[] = (() => {
-  // Fibonacci sphere: near-uniform directions.
+/** `count` near-uniform directions (a Fibonacci sphere). */
+export function sphereDirections(count: number): Vec3[] {
   const out: Vec3[] = [];
   const golden = Math.PI * (3 - Math.sqrt(5));
-  for (let i = 0; i < RAY_COUNT; i++) {
-    const y = 1 - (2 * (i + 0.5)) / RAY_COUNT;
+  for (let i = 0; i < count; i++) {
+    const y = 1 - (2 * (i + 0.5)) / count;
     const r = Math.sqrt(1 - y * y);
     const a = i * golden;
     out.push({ x: Math.cos(a) * r, y, z: Math.sin(a) * r });
   }
   return out;
-})();
+}
+
+const RAYS = sphereDirections(RAY_COUNT);
 
 /** Per ray, the bit of the direction bin a surface it hits is seen from. */
 const RAY_BITS = RAYS.map((d) => 1 << directionBin({ x: -d.x, y: -d.y, z: -d.z }));
@@ -292,12 +296,12 @@ function rng(seed: number): () => number {
   };
 }
 
-/** Cells the camera may be planned in, in the order they were reached, each with the height of the floor under it. */
+/** Cells the camera may be planned in, in the order they were reached, each with the height of the floor under it (NaN: none in range). */
 export class ReachedCells {
   readonly ix: number[] = [];
   readonly iy: number[] = [];
   readonly iz: number[] = [];
-  /** Centre height of the floor cell under it. */
+  /** Centre height of the floor cell under it, NaN when there is none in range. */
   readonly floor: number[] = [];
   private readonly grid = new CellGrid();
 
@@ -328,6 +332,9 @@ export class ReachedCells {
  * window or over a balcony into a world's void has no floor under it, so the
  * fill stops there instead of leaking out (and rooftops or ledges seen only
  * through a window aren't connected to the inside by supported space).
+ *
+ * With "only explore here" boxes no floor is needed: the fill can't leave the
+ * boxes, so the camera may fly in them, up beside a tall wall for example.
  */
 export function reachableSpace(
   map: SpaceMap,
@@ -351,10 +358,11 @@ export function reachableSpace(
     for (let k = 1; k <= steps; k++) if (cells.get(ix, iy - k, iz) & OCCUPIED) return (iy - k + 0.5) * s;
     return null;
   };
-  /** The floor under a free cell, or null when the camera may not be there. */
+  const flying = zones.include.length > 0;
+  /** The floor under a free cell (NaN: none, but it may fly there), or null when the camera may not be there. */
   const passable = (ix: number, iy: number, iz: number): number | null => {
     const c = centre(ix, iy, iz);
-    return length(sub(c, origin)) <= settings.maxRadius && zones.allowed(c) ? floorUnder(ix, iy, iz) : null;
+    return length(sub(c, origin)) <= settings.maxRadius && zones.allowed(c) ? (floorUnder(ix, iy, iz) ?? (flying ? NaN : null)) : null;
   };
 
   const reached = new ReachedCells();
@@ -392,8 +400,9 @@ export function reachableSpace(
 
 /**
  * Candidate camera spots: reachable cells sampled uniformly at random, each
- * lifted to every viewHeight above its floor, kept below the ceiling. With
- * `target`, only spots at a useful distance from it.
+ * lifted to every viewHeight above its floor, kept below the ceiling. Cells
+ * with no floor in range are spots as they are, and get half of the candidates.
+ * With `target`, only spots at a useful distance from it.
  */
 export function candidateSpots(
   map: SpaceMap,
@@ -407,12 +416,24 @@ export function candidateSpots(
   const heights = settings.viewHeights.length ? settings.viewHeights : [0];
   const maxHeight = Math.max(...heights);
   // How many base cells to sample so roughly `candidates` spots come out.
-  const want = Math.max(1, Math.ceil(settings.candidates / Math.max(1, heights.length * 0.6)));
+  const flying = reached.floor.some(Number.isNaN);
+  const onFloor = flying ? settings.candidates / 2 : settings.candidates;
+  const want = Math.max(1, Math.ceil(onFloor / Math.max(1, heights.length * 0.6)));
+  const wantFlying = Math.ceil(settings.candidates / 2);
   const sample: Array<{ c: Vec3; floor: number }> = [];
+  const air: Vec3[] = [];
   let eligible = 0;
+  let eligibleAir = 0;
   for (let i = 0; i < reached.size; i++) {
     const c = { x: (reached.ix[i]! + 0.5) * s, y: (reached.iy[i]! + 0.5) * s, z: (reached.iz[i]! + 0.5) * s };
     if (target && Math.hypot(c.x - target.center.x, c.z - target.center.z) > settings.viewDistance) continue;
+    if (Number.isNaN(reached.floor[i]!)) {
+      if (target && length(sub(c, target.center)) > settings.viewDistance) continue;
+      eligibleAir++;
+      const pick = air.length < wantFlying ? air.length : Math.floor(random() * eligibleAir);
+      if (pick < wantFlying) air[pick] = c;
+      continue;
+    }
     eligible++;
     const pick = sample.length < want ? sample.length : Math.floor(random() * eligible);
     if (pick >= want) continue;
@@ -437,24 +458,27 @@ export function candidateSpots(
     }
     return null;
   };
+  const add = (p: Vec3) => {
+    if (target) {
+      const distance = length(sub(p, target.center));
+      if (distance < MIN_TARGET_DISTANCE || distance > settings.viewDistance) return;
+    }
+    const key = map.key(p);
+    if (taken.has(key) || !reached.has(cellOf(p.x, s), cellOf(p.y, s), cellOf(p.z, s)) || !zones.allowed(p) || !hasClearance(map, p, settings.clearance)) return;
+    taken.add(key);
+    spots.push(p);
+  };
   for (const { c, floor } of sample) {
     const ceiling = ceilingOver(c, floor);
     for (const h of heights) {
       let y = floor + h;
       if (ceiling !== null) y = Math.min(y, ceiling - settings.clearance);
       if (y <= floor + settings.clearance) continue;
-      const p = { x: c.x, y, z: c.z };
-      if (target) {
-        const distance = length(sub(p, target.center));
-        if (distance < MIN_TARGET_DISTANCE || distance > settings.viewDistance) continue;
-      }
-      const key = map.key(p);
-      if (taken.has(key) || !reached.has(cellOf(p.x, s), cellOf(p.y, s), cellOf(p.z, s)) || !zones.allowed(p) || !hasClearance(map, p, settings.clearance)) continue;
-      taken.add(key);
-      spots.push(p);
+      add({ x: c.x, y, z: c.z });
     }
   }
-  return { spots, sampled: sample.length };
+  for (const c of air) add(c);
+  return { spots, sampled: sample.length + air.length };
 }
 
 /**

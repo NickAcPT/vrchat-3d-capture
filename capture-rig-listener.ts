@@ -6,10 +6,14 @@
 //   Set Center    optional: the camera's position is where to capture, whoever is there,
 //                 wherever the camera is aimed. Press again without moving it to undo
 //
-//   bun capture-rig-listener.ts [--root <scans folder>]
+//   bun capture-rig-listener.ts [--root <scans folder>] [--exit-with-parent]
+//
+// --exit-with-parent stops it when what started it exits. SteamVR needs that: Steam counts
+// SteamVR as running, and will not start it again, until everything it started is gone too.
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { captureOrbit } from "./capture-rig/orbit";
+import { onParentExit } from "./capture-rig/parent-process";
 import type { Vec3 } from "./extract-frames-to-colmap";
 import { API_BASE_URL, getOscTree, getPose, setParameter } from "./world-scan/src/api";
 
@@ -245,6 +249,11 @@ async function stop(): Promise<void> {
 let currentPaths: MenuPaths | undefined;
 process.on("SIGINT", () => void stop());
 process.on("SIGTERM", () => void stop());
+if (process.argv.includes("--exit-with-parent")) {
+  onParentExit(() => {
+    if (!stopping) void stop();
+  });
+}
 
 let lastProblem: string | undefined;
 while (!stopping) {

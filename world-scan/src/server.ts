@@ -57,7 +57,8 @@ function project(slug: string): Project {
   // Saved maps from an older version (or missing): rebuild them as a job, so the UI shows progress.
   if (p.stale && !scanner.job && !autoRebuilt.has(slug)) {
     autoRebuilt.add(slug); // once per server run; after a failure, "Rebuild cloud" retries
-    scanner.runRebuild(p, `${slug}: the saved point cloud / space map are out of date; rebuilding them from the captures`);
+    if (p.missing.length) scanner.runCatchUp(p);
+    else scanner.runRebuild(p, `${slug}: the saved point cloud / space map are out of date; rebuilding them from the captures`);
   }
   return p;
 }

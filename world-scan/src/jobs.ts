@@ -449,7 +449,6 @@ export class Scanner {
           if (project.state.stations.length === 0) {
             this.log("EXPERIMENTAL explore: no stations yet, starting with a 360 at the camera");
             await this.capturePanorama(project, "explore", { x: startPose[0], y: startPose[1], z: startPose[2] }, signal, "Seed 360");
-            await project.saveMaps();
           }
           if (signal.aborted) return;
           if (settings.strategy === "parallax") {
@@ -473,7 +472,6 @@ export class Scanner {
             );
             const complete = await this.capturePanorama(project, "explore", p, signal, `Station ${n}/${settings.maxStations}`);
             current = p;
-            await project.saveMaps();
             this.emit({ type: "project", slug: project.slug, t: Date.now() });
             if (!complete) break;
           }
@@ -613,7 +611,6 @@ export class Scanner {
       );
       shots += taken;
       avoid.push(...failed);
-      await project.saveMaps();
       this.emit({ type: "project", slug: project.slug, t: Date.now() });
       if (signal.aborted) break;
       emptyRounds = taken === 0 ? emptyRounds + 1 : 0;
@@ -784,6 +781,17 @@ export class Scanner {
     } finally {
       this.masking = false;
     }
+  }
+
+  /** Adds the shots the saved cloud and space map lack (the server stopped before saving them). */
+  runCatchUp(project: Project): void {
+    this.start("rebuild", project, async () => {
+      const t = performance.now();
+      const shots = project.missing.length;
+      await project.catchUp(this.progress("Adding unsaved shots"));
+      this.log(`${project.slug}: added ${shots} shot${shots === 1 ? "" : "s"} taken since the cloud and space map were last saved, in ${seconds(t)}`);
+      await this.finish(project);
+    });
   }
 
   runRebuild(project: Project, reason?: string): void {

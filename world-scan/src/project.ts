@@ -36,6 +36,10 @@ import {
 } from "./pointcloud.ts";
 
 const STATE_FILE = "world-scan.json";
+/** In STATE_DIR: which shots the saved cloud and space map hold. */
+const SAVED_SHOTS_FILE = "maps.json";
+/** A job that leaves the saved maps lacking at most this many shots doesn't rewrite them. */
+const MAX_UNSAVED_SHOTS = 24;
 const STATE_DIR = ".world-scan";
 
 export type HdrSettings = {
@@ -248,8 +252,12 @@ async function readRgb24Async(path: string, width: number, height: number): Prom
 export class Project {
   cloud: VoxelCloud;
   space: SpaceMap;
-  /** The cloud / space map don't reflect the captures yet and need a rebuild. */
+  /** The cloud / space map don't reflect the captures yet and need a rebuild (or catchUp, when `missing` has shots). */
   stale = false;
+  /** Shots taken after the maps were last saved, and not in the loaded ones yet (the server stopped before saving). */
+  missing: CaptureRecord[] = [];
+  /** Shots in the maps on disk; null when those can't be added to and have to be written again. */
+  private savedShots: ReadonlySet<number> | null = null;
 
   private constructor(
     readonly root: string,
@@ -312,12 +320,19 @@ export class Project {
       const cloud = VoxelCloud.deserialize(readFileSync(cloudFile));
       const space = SpaceMap.deserialize(readFileSync(spaceFile));
       if (cloud.voxelSize === state.settings.cloud.voxelSize && space.cellSize === state.settings.explore.cellSize && space.hasViews) {
-        project.cloud = cloud;
-        project.space = space;
-        return project;
+        const saved = project.readSavedShots();
+        const taken = new Set(state.captures.map((c) => c.id));
+        if (saved && [...saved].every((id) => taken.has(id))) {
+          project.cloud = cloud;
+          project.space = space;
+          project.savedShots = saved;
+          project.missing = state.captures.filter((c) => !saved.has(c.id));
+          project.stale = project.missing.length > 0;
+          return project;
+        }
       }
     }
-    // Saved maps are missing, from another version, or built with other sizes:
+    // Saved maps are missing, from another version, built with other sizes, or hold shots since deleted:
     // the caller rebuilds them (server: as a job, so the UI shows progress).
     project.stale = state.captures.length > 0;
     return project;
@@ -330,10 +345,66 @@ export class Project {
     renameSync(temp, file);
   }
 
+  /**
+   * Writes the cloud and space map. Both are written whole (gigabytes for a big
+   * scan), so this is not for after every few shots: shots are on disk as soon as
+   * they are taken, and catchUp adds the ones a saved map lacks.
+   */
   async saveMaps(): Promise<void> {
-    mkdirSync(join(this.root, STATE_DIR), { recursive: true });
-    await Bun.write(join(this.root, STATE_DIR, "cloud.bin"), this.cloud.serialize());
-    await Bun.write(join(this.root, STATE_DIR, "space.bin"), this.space.serialize());
+    const dir = join(this.root, STATE_DIR);
+    mkdirSync(dir, { recursive: true });
+    const shots = this.state.captures.map((c) => c.id);
+    const files = [["cloud.bin", this.cloud.serialize()], ["space.bin", this.space.serialize()]] as const;
+    for (const [name, bytes] of files) await Bun.write(join(dir, `${name}.tmp`), bytes);
+    // Renamed only once complete; without its list of shots, a half-replaced pair is rebuilt.
+    this.writeSavedShots(null);
+    for (const [name] of files) renameSync(join(dir, `${name}.tmp`), join(dir, name));
+    this.writeSavedShots(shots);
+    this.savedShots = new Set(shots);
+  }
+
+  /** Saves the maps unless the saved ones lack only a few shots, which catchUp adds quickly. */
+  private async saveMapsIfNeeded(): Promise<void> {
+    const saved = this.savedShots;
+    if (saved && this.state.captures.filter((c) => !saved.has(c.id)).length <= MAX_UNSAVED_SHOTS) return;
+    await this.saveMaps();
+  }
+
+  /** Records which shots cloud.bin / space.bin hold (null: they are being replaced). */
+  private writeSavedShots(shots: readonly number[] | null): void {
+    const file = join(this.root, STATE_DIR, SAVED_SHOTS_FILE);
+    writeFileSync(`${file}.tmp`, JSON.stringify({ shots }));
+    renameSync(`${file}.tmp`, file);
+  }
+
+  private readSavedShots(): Set<number> | null {
+    const file = join(this.root, STATE_DIR, SAVED_SHOTS_FILE);
+    if (!existsSync(file)) {
+      // Saved before this list was kept, when the maps were written after every round. Written
+      // now, so shots taken from here on are known to be missing from them.
+      const shots = this.state.captures.map((c) => c.id);
+      this.writeSavedShots(shots);
+      return new Set(shots);
+    }
+    try {
+      const { shots } = JSON.parse(readFileSync(file, "utf8")) as { shots: number[] | null };
+      return shots && new Set(shots);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Adds the `missing` shots to the loaded maps, from their files. */
+  async catchUp(onProgress?: Progress): Promise<void> {
+    try {
+      await this.forEachFrame(this.missing, (frame, record) => this.integrate(frame, record, 1), onProgress);
+    } catch {
+      // Some may be in already, so trying again would add those twice.
+      await this.rebuild(onProgress);
+      return;
+    }
+    this.missing = [];
+    this.stale = false;
   }
 
   addStation(kind: StationKind, position: Vec3, views = false): Station {
@@ -547,6 +618,9 @@ export class Project {
     const space = new SpaceMap(this.state.settings.explore.cellSize);
     this.cloud = cloud;
     this.space = space;
+    this.savedShots = null;
+    this.missing = [];
+    this.stale = true; // until every shot is in, so a failed rebuild isn't taken for a finished one
     await this.forEachFrame(this.state.captures, (frame, record) => this.integrate(frame, record, 1), onProgress);
     this.stale = false;
     this.state.mapSettings = this.mapSettingsKey();
@@ -562,6 +636,8 @@ export class Project {
     const wanted = new Set(ids);
     const doomed = this.state.captures.filter((c) => wanted.has(c.id));
     let subtracted = false;
+    if (this.missing.length) await this.catchUp(onProgress);
+    if (doomed.length) this.savedShots = null; // the saved maps hold shots that are about to go
     if (!this.stale && this.state.mapSettings === this.mapSettingsKey()) {
       try {
         await this.forEachFrame(doomed, (frame, record) => this.integrate(frame, record, -1), onProgress);
@@ -934,7 +1010,7 @@ export class Project {
       writePoints3DTxt(join(this.root, "points3D.txt"), exported, toColmap),
       writePly(join(this.root, "points3D.ply"), exported, toColmap),
     ]);
-    await this.saveMaps();
+    await this.saveMapsIfNeeded();
     this.state.lastExport = { points: exported.size, voxelSize: exported.voxelSize };
     this.state.originOffset = offset;
     this.saveState();

@@ -8,18 +8,28 @@
   </head>
   <body>
     <aside id="panel">
-      <header>
-        <h1>World Scan</h1>
-        <div id="api-status" class="pill">API…</div>
-      </header>
+      <div id="panel-top">
+        <header>
+          <h1>World Scan</h1>
+          <div id="api-status" class="pill" role="status">Connecting…</div>
+        </header>
+        <div id="job" class="job hidden">
+          <div class="job-line">
+            <span id="job-label"></span>
+            <button id="btn-stop" class="danger" disabled>Stop</button>
+          </div>
+          <progress id="job-progress" max="1" value="0" aria-labelledby="job-label"></progress>
+          <div id="job-eta" class="muted"></div>
+        </div>
+      </div>
 
       <section>
         <h2>Project</h2>
         <div class="row">
-          <select id="project-select"><option value="">No project</option></select>
+          <select id="project-select" aria-label="Project"><option value="">No project</option></select>
         </div>
         <form id="create-form" class="row">
-          <input id="new-name" placeholder="New project name" autocomplete="off" />
+          <input id="new-name" placeholder="New project name" aria-label="New project name" autocomplete="off" required />
           <button type="submit">Create</button>
         </form>
         <p id="project-path" class="muted"></p>
@@ -28,7 +38,7 @@
 
       <section>
         <h2>Capture</h2>
-        <p class="muted">Move the VRChat camera where you want it, then:</p>
+        <p id="capture-hint" class="muted">Move the VRChat camera where you want it, then:</p>
         <div class="buttons">
           <button id="btn-360" class="primary" disabled>360° here</button>
           <button id="btn-single" disabled>Single photo</button>
@@ -36,11 +46,6 @@
         </div>
         <div class="buttons">
           <button id="btn-explore" disabled title="Picks and captures new stations on its own">Explore <span class="tag">experimental</span></button>
-          <button id="btn-stop" class="danger" disabled>Stop</button>
-        </div>
-        <div id="job" class="job hidden">
-          <div id="job-label"></div>
-          <progress id="job-progress" max="1" value="0"></progress>
         </div>
       </section>
 
@@ -101,18 +106,50 @@
         <span class="gizmo-hint muted">Drag a face's square to resize it · Shift: both sides · Ctrl: snap</span>
       </div>
       <button id="camera-tag" class="hidden" type="button" title="Where the VRChat camera is. Click (or C) to orbit around it"><span class="arrow">&#10148;</span><span class="text">Camera</span></button>
+      <div id="spot-bar" class="gizmo-bar hidden">
+        <span id="spot-label"></span>
+        <button id="spot-shoot" class="primary"></button>
+        <button id="spot-done" title="Deselect (Esc)">Done <kbd>Esc</kbd></button>
+      </div>
+      <div id="empty-state" class="hidden"><strong></strong><span></span></div>
+      <div id="coverage-bar" class="view-tools left">
+        <div id="coverage-legend" class="hidden">
+          <div class="ramp"></div>
+          <div class="ramp-labels"><span>0–1 directions</span><span id="ramp-good"></span></div>
+          <div id="coverage-share"></div>
+          <div class="muted"><span class="swatch-grey"></span>Not counted: outside your boxes, or out of the camera's reach</div>
+        </div>
+        <button id="coverage-toggle" disabled aria-pressed="false" title="Colour the surfaces by how many directions they were photographed from (V)">Coverage <kbd>V</kbd></button>
+        <button id="spot-pick" disabled title="Then click a surface to photograph it from new directions (B)">Shoot this better <kbd>B</kbd></button>
+      </div>
       <div id="floor-bar" class="view-tools">
         <button id="camera-find" disabled title="Orbit around the VRChat camera (C)">Go to camera <kbd>C</kbd></button>
         <span id="floor-label" class="muted"></span>
         <button id="floor-pick" disabled title="Then click a point on the floor: it becomes Y 0 of the COLMAP output (and the grid)">Set floor</button>
         <button id="floor-clear" class="hidden" title="Back to the COLMAP origin setting's own Y 0">Clear floor</button>
+        <button id="help-toggle" aria-expanded="false" aria-controls="viewer-help" title="Mouse and keyboard controls (?)">?</button>
       </div>
       <div id="station-bar" class="gizmo-bar hidden">
         <span id="station-label"></span>
         <button id="station-delete" class="danger" title="Delete this station and its shots (Del)">Delete <kbd>Del</kbd></button>
         <button id="station-done" title="Deselect (Esc)">Done <kbd>Esc</kbd></button>
       </div>
-      <div id="viewer-help" class="muted">Drag to orbit · right-drag to pan · scroll to zoom · F to frame the cloud · C to go to the camera · click a station to delete it, or a zone box to move / turn / resize it</div>
+      <dl id="viewer-help" class="hidden">
+        <dt>Drag</dt><dd>Orbit</dd>
+        <dt>Right-drag</dt><dd>Pan</dd>
+        <dt>Scroll</dt><dd>Zoom</dd>
+        <dt>Double-click</dt><dd>Centre the view on a point</dd>
+        <dt>Click</dt><dd>Select a station or box; in the coverage view, a spot to shoot better</dd>
+        <dt><kbd>F</kbd></dt><dd>Show the whole scan</dd>
+        <dt><kbd>C</kbd></dt><dd>Go to the VRChat camera</dd>
+        <dt><kbd>V</kbd></dt><dd>Coverage view</dd>
+        <dt><kbd>B</kbd></dt><dd>Pick a spot to shoot better</dd>
+        <dt><kbd>W</kbd> <kbd>E</kbd> <kbd>R</kbd></dt><dd>Move, rotate or resize the selected box</dd>
+        <dt><kbd>X</kbd></dt><dd>Box or world axes</dd>
+        <dt><kbd>Del</kbd></dt><dd>Delete the selected station</dd>
+        <dt><kbd>Esc</kbd></dt><dd>Cancel or deselect</dd>
+      </dl>
+      <div id="toasts" aria-live="polite"></div>
     </main>
 
     <script type="module" src="./app.ts"></script>

@@ -24,7 +24,7 @@ type Summary = {
   exported: { points: number; voxelSize: number } | null;
   space: { occupied: number; free: number; cellSize: number };
 };
-type Job = { kind: string; slug: string; progress: { done: number; total: number }; message: string } | null;
+type Job = { kind: string; slug: string; startedAt: number; progress: { done: number; total: number }; message: string } | null;
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -257,9 +257,13 @@ function frameCloud(): void {
 }
 window.addEventListener("keydown", (e) => {
   const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement;
-  if (typing) return;
+  // Ctrl+C, Ctrl+F and the like belong to the browser.
+  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "f") frameCloud();
   else if (e.key === "c") focusLiveCamera();
+  else if (e.key === "v") toggleCoverage();
+  else if (e.key === "b") togglePicking("spot");
+  else if (e.key === "?") toggleHelp();
   else if (e.key === "w" && selectedZone !== null) setGizmoMode("translate");
   else if (e.key === "e" && selectedZone !== null) setGizmoMode("rotate");
   else if (e.key === "r" && selectedZone !== null) setGizmoMode("resize");
@@ -268,31 +272,197 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "Escape") {
     // One step back at a time: a face drag, then floor picking, then the selection.
     if (faceDrag) endFaceDrag(true);
-    else if (pickingFloor) setPickingFloor(false);
+    else if (picking) setPicking(null);
+    else if (!$("viewer-help").classList.contains("hidden")) toggleHelp();
     else {
       selectZone(null);
       selectStation(null);
+      selectSpot(null);
     }
   }
 });
 
+/** What the loaded cloud's points look like, per point: their colour, and the directions they were seen from. */
+let preview: { rgb: Uint8Array; directions: Uint8Array | null } | null = null;
+type CoverageSummary = { surfaces: number; byDirections: number[] };
+let coverage: CoverageSummary | null = null;
+let previewRequest = 0;
+
 async function loadPreview(slug: string, reframe: boolean): Promise<void> {
-  const buffer = await (await fetch(`/api/projects/${slug}/preview.bin?max=600000`)).arrayBuffer();
+  const request = ++previewRequest;
+  // Working the coverage out takes the server a moment on a big scan, so not between a job's photos unless it's shown.
+  const withCoverage = coverageOn || !job;
+  const response = await fetch(`/api/projects/${slug}/preview.bin?max=600000${withCoverage ? "&coverage=1" : ""}`);
+  if (!response.ok) throw new Error(`Could not load the point cloud (${response.status})`);
+  const buffer = await response.arrayBuffer();
+  if (request !== previewRequest || current?.slug !== slug) return; // a newer one is on its way
   const n = new DataView(buffer).getUint32(0, true);
   const positions = new Float32Array(buffer, 4, n * 3).slice();
   for (let i = 2; i < positions.length; i += 3) positions[i] = -positions[i]!;
-  const colours = new Uint8Array(buffer, 4 + n * 12, n * 3);
+  const colours = 4 + n * 12;
+  preview = {
+    rgb: new Uint8Array(buffer, colours, n * 3),
+    directions: withCoverage ? new Uint8Array(buffer, colours + n * 3, n) : null,
+  };
+  const summary = response.headers.get("x-coverage");
+  coverage = summary ? (JSON.parse(summary) as CoverageSummary) : null;
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute("color", new THREE.Uint8BufferAttribute(colours, 3, true));
+  geometry.setAttribute("color", new THREE.Uint16BufferAttribute(new Uint16Array(n * 3), 3, true));
   if (cloud) {
     cloud.geometry.dispose();
     world.remove(cloud);
   }
   cloud = new THREE.Points(geometry, cloudMaterial);
   world.add(cloud);
+  colourCloud();
   if (reframe) frameCloud();
   renderFloorBar();
+  renderSpot();
+  renderStats();
+}
+
+// --- coverage view --------------------------------------------------------------
+// Colours each surface by how many directions it was photographed from: red for
+// one or none, through yellow, to green at the project's targetViews.
+
+const NOT_COUNTED = 255;
+const RAMP: Array<[number, number, number]> = [[232, 60, 72], [250, 204, 64], [52, 199, 123]];
+const GREY: [number, number, number] = [89, 96, 107];
+let coverageOn = false;
+/** 8-bit sRGB to 16-bit linear light, which three.js takes vertex colours as. */
+const LINEAR = Uint16Array.from({ length: 256 }, (_, v) => Math.round(new THREE.Color().setRGB(v / 255, 0, 0, THREE.SRGBColorSpace).r * 65535));
+
+const exploreSetting = (key: string, fallback: number) => Number((current?.settings.explore as Record<string, unknown> | undefined)?.[key] ?? fallback);
+
+function levelColour(directions: number, target: number): [number, number, number] {
+  if (directions === NOT_COUNTED) return GREY;
+  const t = directions >= target ? 1 : Math.max(0, (directions - 1) / Math.max(1, target - 1));
+  const [from, to, f] = t < 0.5 ? [RAMP[0]!, RAMP[1]!, t * 2] : [RAMP[1]!, RAMP[2]!, t * 2 - 1];
+  return [0, 1, 2].map((c) => Math.round(from[c]! + (to[c]! - from[c]!) * f)) as [number, number, number];
+}
+
+function colourCloud(): void {
+  if (cloud && preview) {
+    const attribute = cloud.geometry.getAttribute("color") as THREE.BufferAttribute;
+    const out = attribute.array as Uint16Array;
+    const { rgb, directions } = preview;
+    if (coverageOn && directions) {
+      const target = exploreSetting("targetViews", 5);
+      const levels = Array.from({ length: 256 }, (_, n) => levelColour(n, target));
+      for (let i = 0; i < directions.length; i++) {
+        const at = i * 3;
+        // Keep some of the photo's light and dark, so shapes stay readable.
+        const light = (rgb[at]! * 0.3 + rgb[at + 1]! * 0.59 + rgb[at + 2]! * 0.11) / 255;
+        const shade = 0.5 + 0.5 * Math.sqrt(light);
+        const colour = levels[directions[i]!]!;
+        for (let c = 0; c < 3; c++) out[at + c] = LINEAR[Math.round(colour[c]! * shade)]!;
+      }
+    } else for (let i = 0; i < rgb.length; i++) out[i] = LINEAR[rgb[i]!]!;
+    attribute.needsUpdate = true;
+  }
+  renderCoverage();
+}
+
+/** Share of the counted surfaces seen from at least `directions` directions, as a percentage. */
+function coverageShare(directions: number): string {
+  if (!coverage?.surfaces) return "–";
+  const seen = coverage.byDirections.reduce((n, count, i) => (i >= directions ? n + count : n), 0);
+  return `${Math.round((seen / coverage.surfaces) * 100)}%`;
+}
+
+function renderCoverage(): void {
+  const button = $<HTMLButtonElement>("coverage-toggle");
+  button.disabled = !cloud;
+  button.classList.toggle("active", coverageOn);
+  button.setAttribute("aria-pressed", String(coverageOn));
+  $("coverage-legend").classList.toggle("hidden", !coverageOn || !cloud);
+  const target = exploreSetting("targetViews", 5);
+  $("coverage-legend").querySelector<HTMLElement>(".ramp")!.style.background = `linear-gradient(90deg, ${RAMP.map((c) => `rgb(${c.join()})`).join()})`;
+  $("ramp-good").textContent = `${target}+`;
+  $("coverage-share").textContent = !coverage
+    ? "Working it out…"
+    : coverage.surfaces
+      ? `${coverageShare(3)} of surfaces seen from 3+ directions`
+      : "No surfaces to count yet";
+}
+
+function reloadPreview(): void {
+  if (current) loadPreview(current.slug, false).catch((e: unknown) => log((e as Error).message, "error"));
+}
+
+function toggleCoverage(): void {
+  if (!cloud) return;
+  coverageOn = !coverageOn;
+  colourCloud();
+  if (coverageOn && !preview?.directions) reloadPreview();
+}
+
+// --- "Shoot this better" ----------------------------------------------------------
+
+/** The picked spot, in Unity world. */
+let spot: Vec3 | null = null;
+const spotMarker = new THREE.Group();
+{
+  const material = (opacity: number, wireframe: boolean) =>
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity, wireframe, depthWrite: false });
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(0.04, 12, 8), new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false }));
+  dot.renderOrder = 3;
+  // The unit spheres are scaled to spotRadius: the surfaces inside are the ones the shots are planned for.
+  spotMarker.add(dot, new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), material(0.08, false)), new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), material(0.16, true)));
+  spotMarker.visible = false;
+  world.add(spotMarker);
+}
+
+/** Directions the cloud point nearest `p` was seen from, or null when not known. */
+function directionsAt(p: Vec3): number | null {
+  if (!cloud || !preview?.directions) return null;
+  const pos = cloud.geometry.getAttribute("position").array as Float32Array;
+  let best = -1;
+  let bestD = Infinity;
+  for (let i = 0; i < pos.length; i += 3) {
+    const d = (pos[i]! - p.x) ** 2 + (pos[i + 1]! - p.y) ** 2 + (pos[i + 2]! + p.z) ** 2;
+    if (d < bestD) [best, bestD] = [i / 3, d];
+  }
+  return best < 0 ? null : preview.directions[best]!;
+}
+
+function selectSpot(p: Vec3 | null): void {
+  if (p) {
+    selectZone(null);
+    selectStation(null);
+  }
+  if (!p && !spot) return;
+  spot = p;
+  renderSpot();
+}
+
+function renderSpot(): void {
+  spotMarker.visible = spot !== null;
+  $("spot-bar").classList.toggle("hidden", !spot);
+  if (!spot) return;
+  spotMarker.position.copy(toThree(spot));
+  const radius = exploreSetting("spotRadius", 1);
+  spotMarker.children.slice(1).forEach((o) => o.scale.setScalar(radius));
+  const n = directionsAt(spot);
+  const seen =
+    n === null ? "" : n === NOT_COUNTED ? " · outside your boxes, or out of the camera's reach" : n === 0 ? " · not seen up close yet" : ` · seen from ${n} direction${n === 1 ? "" : "s"}`;
+  $("spot-label").textContent = `Spot (${spot.x.toFixed(2)}, ${spot.y.toFixed(2)}, ${spot.z.toFixed(2)})${seen}`;
+  updateButtons();
+}
+
+async function shootSpot(): Promise<void> {
+  if (!current || !spot) return;
+  try {
+    await post(`/api/projects/${current.slug}/improve`, { point: spot });
+  } catch (error) {
+    log((error as Error).message, "error");
+  }
+}
+
+function toggleHelp(): void {
+  const hidden = $("viewer-help").classList.toggle("hidden");
+  $("help-toggle").setAttribute("aria-expanded", String(!hidden));
 }
 
 let selectedStation: number | null = null;
@@ -407,7 +577,10 @@ function drawStations(stations: Station[]): void {
 }
 
 function selectStation(id: number | null): void {
-  if (id !== null) selectZone(null);
+  if (id !== null) {
+    selectZone(null);
+    selectSpot(null);
+  }
   if (id === selectedStation) return;
   selectedStation = id;
   drawStations(current?.stations ?? []);
@@ -594,6 +767,7 @@ function scaleHandles(): void {
 
 function selectZone(id: number | null): void {
   if (id !== null && selectedStation !== null) selectStation(null);
+  if (id !== null) selectSpot(null);
   if (id === selectedZone) return;
   selectedZone = id;
   drawZones(current?.zones ?? []);
@@ -678,7 +852,7 @@ function setHoveredHandle(handle: THREE.Mesh | null): void {
   if (hoveredHandle) (hoveredHandle.material as THREE.MeshBasicMaterial).color.setHex(HANDLE_COLOUR);
   hoveredHandle = handle;
   if (handle) (handle.material as THREE.MeshBasicMaterial).color.setHex(HANDLE_HOVER);
-  renderer.domElement.style.cursor = handle ? "grab" : pickingFloor ? "crosshair" : "";
+  renderer.domElement.style.cursor = handle ? "grab" : picking ? "crosshair" : "";
 }
 
 /**
@@ -710,7 +884,7 @@ let faceDrag: {
 renderer.domElement.addEventListener(
   "pointerdown",
   (e) => {
-    if (e.button !== 0 || pickingFloor) return;
+    if (e.button !== 0 || picking) return;
     const handle = handleUnder(e);
     const zone = current?.zones.find((z) => z.id === selectedZone);
     const group = handle?.parent as THREE.Group | undefined;
@@ -734,7 +908,7 @@ renderer.domElement.addEventListener(
 
 renderer.domElement.addEventListener("pointermove", (e) => {
   if (!faceDrag) {
-    if (e.buttons === 0) setHoveredHandle(pickingFloor ? null : handleUnder(e));
+    if (e.buttons === 0) setHoveredHandle(picking ? null : handleUnder(e));
     return;
   }
   if (e.pointerId !== faceDrag.pointerId) return;
@@ -776,7 +950,8 @@ renderer.domElement.addEventListener("pointercancel", (e) => faceDrag?.pointerId
 // "Set floor", then click a point on the floor: its height (refined on the
 // server from the up-facing points around it) becomes the output's Y 0.
 
-let pickingFloor = false;
+/** What the next click on the cloud picks: the floor, or a spot to shoot better. */
+let picking: "floor" | "spot" | null = null;
 const floorMarker = new THREE.Group();
 {
   const ring = new THREE.LineLoop(unitRing, new THREE.LineBasicMaterial({ color: HANDLE_HOVER, depthTest: false }));
@@ -791,22 +966,32 @@ const floorMarker = new THREE.Group();
   scene.add(floorMarker);
 }
 
-function setPickingFloor(on: boolean): void {
-  pickingFloor = on && cloud !== null;
+function setPicking(mode: typeof picking): void {
+  picking = cloud ? mode : null;
   floorMarker.visible = false;
-  if (pickingFloor) {
+  if (picking) {
     selectZone(null);
     selectStation(null);
+    selectSpot(null);
   }
-  renderer.domElement.style.cursor = pickingFloor ? "crosshair" : "";
+  renderer.domElement.style.cursor = picking ? "crosshair" : "";
   renderFloorBar();
+}
+
+function togglePicking(mode: "floor" | "spot"): void {
+  if (mode === "spot" && !cloud) return;
+  setPicking(picking === mode ? null : mode);
 }
 
 function renderFloorBar(): void {
   const button = $<HTMLButtonElement>("floor-pick");
-  button.classList.toggle("active", pickingFloor);
-  button.textContent = pickingFloor ? "Click the floor… (Esc)" : "Set floor";
+  button.classList.toggle("active", picking === "floor");
+  button.textContent = picking === "floor" ? "Click the floor… (Esc)" : "Set floor";
   button.disabled = !current || !cloud;
+  const spotButton = $<HTMLButtonElement>("spot-pick");
+  spotButton.classList.toggle("active", picking === "spot");
+  spotButton.firstChild!.textContent = picking === "spot" ? "Click a surface… (Esc) " : "Shoot this better ";
+  spotButton.disabled = !current || !cloud;
   const clear = $<HTMLButtonElement>("floor-clear");
   clear.classList.toggle("hidden", current?.floor == null);
   $("floor-label").textContent = current?.floor != null ? `Floor: Unity Y ${current.floor.toFixed(3)}` : "";
@@ -816,11 +1001,11 @@ function renderFloorBar(): void {
 {
   let pending: { clientX: number; clientY: number } | null = null;
   renderer.domElement.addEventListener("pointermove", (e) => {
-    if (!pickingFloor) return;
+    if (!picking) return;
     if (!pending) requestAnimationFrame(() => {
       const at = pending;
       pending = null;
-      if (!at || !pickingFloor) return;
+      if (!at || !picking) return;
       const point = pickCloudPoint(at.clientX, at.clientY);
       floorMarker.visible = point !== null;
       if (point) floorMarker.position.copy(point);
@@ -833,7 +1018,7 @@ function renderFloorBar(): void {
 async function pickFloor(e: { clientX: number; clientY: number }): Promise<void> {
   const point = pickCloudPoint(e.clientX, e.clientY);
   if (!point || !current) return log("No point there: click on the cloud's floor", "warn");
-  setPickingFloor(false);
+  setPicking(null);
   await setFloor(fromThree(world.worldToLocal(point)));
 }
 
@@ -852,7 +1037,12 @@ async function setFloor(point: Vec3 | null): Promise<void> {
   renderFloorBar();
 }
 
-$("floor-pick").addEventListener("click", () => setPickingFloor(!pickingFloor));
+$("floor-pick").addEventListener("click", () => togglePicking("floor"));
+$("spot-pick").addEventListener("click", () => togglePicking("spot"));
+$("coverage-toggle").addEventListener("click", toggleCoverage);
+$("spot-shoot").addEventListener("click", () => void shootSpot());
+$("spot-done").addEventListener("click", () => selectSpot(null));
+$("help-toggle").addEventListener("click", toggleHelp);
 $("floor-clear").addEventListener("click", () => void setFloor(null));
 
 // Click (not drag) in the viewer: pick the floor, or the zone under the pointer, or clear the selection.
@@ -865,13 +1055,23 @@ $("floor-clear").addEventListener("click", () => void setFloor(null));
     const start = down;
     down = null;
     if (!start || e.button !== 0 || Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) return;
-    if (pickingFloor) return void pickFloor(e);
+    if (picking === "floor") return void pickFloor(e);
+    if (picking === "spot") {
+      const point = pickCloudPoint(e.clientX, e.clientY);
+      if (!point) return log("No surface there: click on the cloud", "warn");
+      setPicking(null);
+      return selectSpot(fromThree(world.worldToLocal(point)));
+    }
     if (gizmo.dragging || gizmo.axis !== null) return; // a click on the gizmo itself
     const raycaster = pointerRay(e);
     // Stations first: they sit inside zone boxes.
     const stationHit = raycaster.intersectObjects(stationGroup.children.filter((o) => o.userData.stationId !== undefined), false)[0];
     if (stationHit) return selectStation(stationHit.object.userData.stationId as number);
     selectStation(null);
+    // In the coverage view a click picks the surface to shoot better; boxes are selected from their cards.
+    const point = coverageOn ? pickCloudPoint(e.clientX, e.clientY) : null;
+    if (point) return selectSpot(fromThree(world.worldToLocal(point)));
+    selectSpot(null);
     const meshes = zoneGroup.children.map((g) => g.children[0]!);
     const hits = raycaster.intersectObjects(meshes, false);
     // Boxes often overlap (a keep-out wall inside an explore box): pick the
@@ -939,7 +1139,7 @@ function pickCloudPoint(clientX: number, clientY: number): THREE.Vector3 | null 
 // Double-click: glide the view to centre on the cloud point under the pointer
 // (the camera moves with it, keeping its angle and distance).
 renderer.domElement.addEventListener("dblclick", (e) => {
-  if (pickingFloor || hoveredHandle) return;
+  if (picking || hoveredHandle) return;
   const point = pickCloudPoint(e.clientX, e.clientY);
   if (!point) return;
   // From where an unfinished glide has got to, not from its end point.
@@ -954,7 +1154,27 @@ let livePose: [number, number, number, number, number] | null = null;
 
 const select = $<HTMLSelectElement>("project-select");
 
+/** Adds a line to the log. What goes wrong is also shown over the viewer: the log is often scrolled out of view. */
 function log(message: string, level = "info"): void {
+  addLog(message, level);
+  if (level !== "info") toast(message, level);
+}
+
+function toast(message: string, level = "info"): void {
+  const list = $("toasts");
+  for (const old of [...list.children]) if (old.textContent === message) old.remove();
+  const item = document.createElement("button");
+  item.type = "button";
+  item.className = `toast ${level}`;
+  item.textContent = message;
+  item.title = "Dismiss";
+  item.addEventListener("click", () => item.remove());
+  list.append(item);
+  while (list.children.length > 4) list.firstElementChild!.remove();
+  setTimeout(() => item.remove(), level === "error" ? 12_000 : 6_000);
+}
+
+function addLog(message: string, level: string): void {
   const li = document.createElement("li");
   li.className = level;
   li.textContent = `${new Date().toLocaleTimeString()} ${message}`;
@@ -977,15 +1197,27 @@ async function post<T>(path: string, body?: unknown): Promise<T> {
 function updateButtons(): void {
   const has = current !== null;
   const busy = job !== null;
-  $<HTMLButtonElement>("btn-360").disabled = !has || busy;
-  $<HTMLButtonElement>("btn-single").disabled = !has || busy;
-  $<HTMLButtonElement>("btn-skybox").disabled = !has || busy;
-  $<HTMLButtonElement>("btn-explore").disabled = !has || busy;
+  const offline = apiOnline === false;
+  for (const id of ["btn-360", "btn-single", "btn-skybox", "btn-explore"]) $<HTMLButtonElement>(id).disabled = !has || busy || offline;
+  const shoot = $<HTMLButtonElement>("spot-shoot");
+  const spotShots = exploreSetting("spotShots", 10);
+  shoot.disabled = !has || busy || offline;
+  shoot.textContent = busy ? "Wait for the running job" : offline ? "Camera offline" : `Shoot ${spotShots} shot${spotShots === 1 ? "" : "s"}`;
+  $("capture-hint").textContent = !has
+    ? "Open or create a project first."
+    : offline
+      ? "The camera API isn't answering. Start VRChat and the User Camera Pose API."
+      : busy
+        ? "Wait for the running job to finish, or stop it."
+        : "Move the VRChat camera where you want it, then:";
+  renderEmptyState();
   $<HTMLButtonElement>("btn-rebuild").disabled = !has || busy || !current?.captures.length;
   $<HTMLButtonElement>("btn-reset-settings").disabled = !has || busy;
   $<HTMLButtonElement>("btn-zone-include").disabled = !has;
   $<HTMLButtonElement>("btn-zone-exclude").disabled = !has;
-  $<HTMLButtonElement>("btn-stop").disabled = !busy;
+  const stop = $<HTMLButtonElement>("btn-stop");
+  stop.disabled = !busy || stopping;
+  stop.textContent = stopping ? "Stopping…" : "Stop";
   const shots = current?.captures.length ?? 0;
   $<HTMLButtonElement>("btn-select-all").disabled = busy || shots === 0;
   $<HTMLButtonElement>("btn-select-none").disabled = busy || selectedShots.size === 0;
@@ -994,6 +1226,17 @@ function updateButtons(): void {
   deleteSelected.textContent = selectedShots.size ? `Delete selected (${selectedShots.size})` : "Delete selected";
   $<HTMLButtonElement>("btn-delete-all").disabled = busy || shots === 0;
   select.disabled = busy;
+}
+
+/** What to do next, over the viewer while there is nothing in it. */
+function renderEmptyState(): void {
+  const box = $("empty-state");
+  box.classList.toggle("hidden", current !== null && (current.captures.length > 0 || job !== null));
+  const [title, text] = current
+    ? ["Nothing scanned yet", "Move the VRChat camera into the room, then press 360° here."]
+    : ["No project open", "Pick a project on the left, or name a new one and press Create."];
+  box.querySelector("strong")!.textContent = title!;
+  box.querySelector("span")!.textContent = text!;
 }
 
 // --- shots list -----------------------------------------------------------------
@@ -1008,8 +1251,15 @@ function renderShots(): void {
   const existing = new Set(shots.map((s) => s.id));
   for (const id of [...selectedShots]) if (!existing.has(id)) selectedShots.delete(id);
   $("shots-count").textContent = shots.length ? `(${shots.length})` : "";
-  container.replaceChildren();
-  if (!current) return;
+  updateButtons();
+  // Built when the list is opened, and only then kept up to date.
+  if (!current || !$<HTMLDetailsElement>("shots-details").open) return container.replaceChildren();
+  if (tilesOf !== current.slug) {
+    tiles.clear();
+    tilesOf = current.slug;
+  }
+  for (const id of [...tiles.keys()]) if (!existing.has(id)) tiles.delete(id);
+  const content: HTMLElement[] = [];
 
   const byStation = new Map<number, Shot[]>();
   for (const shot of shots) byStation.set(shot.station, [...(byStation.get(shot.station) ?? []), shot]);
@@ -1034,28 +1284,42 @@ function renderShots(): void {
 
     const grid = document.createElement("div");
     grid.className = "shot-grid";
-    for (const shot of stationShots) {
-      const tile = document.createElement("div");
-      tile.className = `shot${selectedShots.has(shot.id) ? " selected" : ""}`;
-      tile.title = `#${shot.id} · pitch ${shot.pitch.toFixed(0)}°, yaw ${shot.yaw.toFixed(0)}° · click to select, shift-click for a range, double-click to open`;
-      const img = document.createElement("img");
-      img.loading = "lazy";
-      img.src = `/api/projects/${current.slug}/captures/${shot.id}/thumb.jpg`;
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.checked = selectedShots.has(shot.id);
-      const label = document.createElement("span");
-      label.className = "label";
-      label.textContent = `#${shot.id} ${shot.pitch.toFixed(0)}/${shot.yaw.toFixed(0)}`;
-      tile.append(img, box, label);
-      tile.addEventListener("click", (e) => toggleShot(shot.id, e.shiftKey));
-      tile.addEventListener("dblclick", () => window.open(`/api/projects/${current!.slug}/captures/${shot.id}/image.png`, "_blank"));
-      grid.append(tile);
-    }
-    container.append(head, grid);
+    grid.append(...stationShots.map(shotTile));
+    content.push(head, grid);
   }
-  updateButtons();
+  container.replaceChildren(...content);
 }
+
+/** Tiles by shot id, reused so the thumbnails don't flicker while a job adds shots. */
+const tiles = new Map<number, HTMLElement>();
+let tilesOf = "";
+
+function shotTile(shot: Shot): HTMLElement {
+  let tile = tiles.get(shot.id);
+  if (!tile) {
+    tile = document.createElement("div");
+    tile.title = `#${shot.id} · pitch ${shot.pitch.toFixed(0)}°, yaw ${shot.yaw.toFixed(0)}° · click to select, shift-click for a range, double-click to open`;
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.alt = `Shot ${shot.id}`;
+    img.src = `/api/projects/${tilesOf}/captures/${shot.id}/thumb.jpg`;
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.tabIndex = -1;
+    const label = document.createElement("span");
+    label.className = "label";
+    label.textContent = `#${shot.id} ${shot.pitch.toFixed(0)}/${shot.yaw.toFixed(0)}`;
+    tile.append(img, box, label);
+    tile.addEventListener("click", (e) => toggleShot(shot.id, e.shiftKey));
+    tile.addEventListener("dblclick", () => window.open(`/api/projects/${current!.slug}/captures/${shot.id}/image.png`, "_blank"));
+    tiles.set(shot.id, tile);
+  }
+  const selected = selectedShots.has(shot.id);
+  tile.className = `shot${selected ? " selected" : ""}`;
+  tile.querySelector("input")!.checked = selected;
+  return tile;
+}
+$("shots-details").addEventListener("toggle", renderShots);
 
 function toggleShot(id: number, range: boolean): void {
   const order = (current?.captures ?? []).map((s) => s.id);
@@ -1085,17 +1349,67 @@ async function deleteShots(body: { ids: number[] } | { all: true }, count: numbe
   }
 }
 
+const JOB_NAMES: Record<string, string> = {
+  "360": "360°",
+  single: "Single photo",
+  explore: "Explore",
+  improve: "Shoot this better",
+  skybox: "Skybox",
+  rebuild: "Rebuild",
+  delete: "Delete",
+  depths: "Depths",
+  export: "Export",
+  masks: "Masks",
+};
+/** Jobs worth saying they ended; the others are quick, or follow from something you just did. */
+const ANNOUNCED = new Set(["360", "single", "explore", "improve", "skybox", "rebuild"]);
+let stopping = false;
+let jobFailed = false;
+/** Stop was pressed during this job. */
+let stopped = false;
+/** Where the current count started, to tell how fast it goes. */
+let pace: { startedAt: number; total: number; done: number; t: number } | null = null;
+
+function timeLeft(): string {
+  if (!job || !job.progress.total) return "";
+  const { done, total } = job.progress;
+  const now = Date.now();
+  if (!pace || pace.startedAt !== job.startedAt || pace.total !== total || done < pace.done) pace = { startedAt: job.startedAt, total, done, t: now };
+  if (done - pace.done < 3 || done >= total) return "";
+  const seconds = ((total - done) * (now - pace.t)) / 1000 / (done - pace.done);
+  if (seconds < 60) return "Less than a minute left";
+  // Explore stops earlier when it runs out of useful shots.
+  return `${job.kind === "explore" ? "Up to" : "About"} ${Math.round(seconds / 60)} min left`;
+}
+
 function renderJob(): void {
-  const box = $("job");
-  box.classList.toggle("hidden", !job);
+  $("job").classList.toggle("hidden", !job);
   if (job) {
-    $("job-label").textContent = `${job.kind}: ${job.message}`;
+    $("job-label").textContent = `${JOB_NAMES[job.kind] ?? job.kind}: ${job.message.replace(/^(360|Spot): /, "")}`;
     const bar = $<HTMLProgressElement>("job-progress");
-    bar.max = Math.max(1, job.progress.total);
-    bar.value = job.progress.done;
-  }
+    const { done, total } = job.progress;
+    bar.max = Math.max(1, total);
+    bar.value = done;
+    $("job-eta").textContent = timeLeft();
+    document.title = `${total ? `${Math.round((done / total) * 100)}% ` : ""}${JOB_NAMES[job.kind] ?? job.kind} · World Scan`;
+  } else document.title = "World Scan";
   updateButtons();
   renderStationBar();
+}
+
+function setJob(next: Job): void {
+  const ended = job && !next ? job : null;
+  if (!job && next) jobFailed = stopped = false;
+  if (stopping) stopped = true;
+  // Masks are written after a capture is stopped, and take their own Stop.
+  if (!next || next.message.startsWith("Masking")) stopping = false;
+  job = next;
+  renderJob();
+  if (!ended) return;
+  if (!jobFailed && ANNOUNCED.has(ended.kind)) toast(`${JOB_NAMES[ended.kind]} ${stopped ? "stopped" : "finished"}`);
+  void refreshProjects();
+  // The boxes' controls depend on the shots; leave them alone while one is being edited.
+  if (!$("zones").contains(document.activeElement)) renderZones();
 }
 
 function renderStats(): void {
@@ -1112,6 +1426,7 @@ function renderStats(): void {
     ...(current.exported && current.exported.points < current.points
       ? ([["Exported", `${current.exported.points.toLocaleString()} (${(current.exported.voxelSize * 100).toFixed(1)} cm)`]] as Array<[string, string]>)
       : []),
+    ...(coverage?.surfaces ? ([["Coverage", `${coverageShare(3)} seen from 3+ directions`]] as Array<[string, string]>) : []),
     ["Seen free", `${current.space.free.toLocaleString()} cells`],
     ...(current.floor !== null ? ([["Floor (Y 0)", `picked, Unity Y ${current.floor.toFixed(3)}`]] as Array<[string, string]>) : []),
   ];
@@ -1128,7 +1443,7 @@ function renderStats(): void {
 
 // Settings form, generated from a field list.
 /** `group` "_" = a top-level setting; `section` overrides the heading it is listed under. */
-type Field = { group: string; key: string; label: string; step?: number; kind?: "bool" | "list" | "select"; options?: Array<[string, string]>; section?: string };
+type Field = { group: string; key: string; label: string; step?: number; kind?: "bool" | "list" | "select"; options?: Array<[string, string]>; section?: string; /** Only for this Explore strategy. */ strategy?: "panorama" | "parallax" };
 const FIELDS: Field[] = [
   { group: "panorama", key: "overlap", label: "Photo overlap (0–0.8)", step: 0.05 },
   { group: "panorama", key: "parallaxOffset", label: "Parallax offset (m)", step: 0.05 },
@@ -1150,24 +1465,26 @@ const FIELDS: Field[] = [
       ["parallax", "Parallax (per shot)"],
     ],
   },
-  { group: "explore", key: "maxStations", label: "Stations per run (360s)", step: 1 },
-  { group: "explore", key: "minStep", label: "Min step (m)", step: 0.1 },
-  { group: "explore", key: "maxStep", label: "Max step (m)", step: 0.1 },
-  { group: "explore", key: "minSpacing", label: "Min station spacing (m)", step: 0.1 },
+  { group: "explore", key: "maxStations", label: "Stations per run (360s)", step: 1, strategy: "panorama" },
+  { group: "explore", key: "minStep", label: "Min step (m)", step: 0.1, strategy: "panorama" },
+  { group: "explore", key: "maxStep", label: "Max step (m)", step: 0.1, strategy: "panorama" },
+  { group: "explore", key: "minSpacing", label: "Min station spacing (m)", step: 0.1, strategy: "panorama" },
   { group: "explore", key: "clearance", label: "Clearance from surfaces (m)", step: 0.05 },
-  { group: "explore", key: "preferredSurfaceDistance", label: "Stay within this of surfaces (m)", step: 0.1 },
+  { group: "explore", key: "preferredSurfaceDistance", label: "Stay within this of surfaces (m)", step: 0.1, strategy: "panorama" },
   { group: "explore", key: "maxRadius", label: "Max distance from start (m)", step: 1 },
-  { group: "explore", key: "heightOffsets", label: "Height offsets (m, comma list)", kind: "list" },
-  { group: "explore", key: "minGain", label: "Stop below gain (cells)", step: 5 },
+  { group: "explore", key: "heightOffsets", label: "Height offsets (m, comma list)", kind: "list", strategy: "panorama" },
+  { group: "explore", key: "minGain", label: "Stop below gain (cells)", step: 5, strategy: "panorama" },
   { group: "explore", key: "newAngleWeight", label: "Gain per surface seen from a new angle", step: 0.5 },
   { group: "explore", key: "viewDistance", label: "Track viewing angles within (m)", step: 0.5 },
   { group: "explore", key: "cellSize", label: "Space grid cell (m)", step: 0.05 },
-  { group: "explore", key: "maxShots", label: "Parallax: shots per run", step: 10 },
-  { group: "explore", key: "shotsPerRound", label: "Parallax: shots planned per round", step: 1 },
-  { group: "explore", key: "viewHeights", label: "Parallax: heights above floor (m, comma list)", kind: "list" },
-  { group: "explore", key: "minShotGain", label: "Parallax: stop below gain per shot", step: 5 },
-  { group: "explore", key: "targetViews", label: "Parallax: directions per surface before it counts less", step: 1 },
-  { group: "explore", key: "candidates", label: "Parallax: spots tried per round", step: 50 },
+  { group: "explore", key: "maxShots", label: "Parallax: shots per run", step: 10, strategy: "parallax" },
+  { group: "explore", key: "shotsPerRound", label: "Parallax: shots planned per round", step: 1, strategy: "parallax" },
+  { group: "explore", key: "viewHeights", label: "Camera heights above floor (m, comma list)", kind: "list" },
+  { group: "explore", key: "minShotGain", label: "Parallax: stop below gain per shot", step: 5, strategy: "parallax" },
+  { group: "explore", key: "targetViews", label: "Directions a surface needs (green in Coverage)", step: 1 },
+  { group: "explore", key: "candidates", label: "Camera spots tried per plan", step: 50 },
+  { group: "explore", key: "spotShots", label: "Shots per spot", step: 1, section: "Shoot this better" },
+  { group: "explore", key: "spotRadius", label: "Size of the spot (radius, m)", step: 0.1, section: "Shoot this better" },
   { group: "hdr", key: "enabled", label: "Exposure-bracketed HDR (EXR in images_hdr/)", kind: "bool" },
   { group: "hdr", key: "brackets", label: "Brackets (EV, comma list; 0 always shot)", kind: "list" },
   {
@@ -1213,13 +1530,27 @@ function renderSettings(): void {
   const form = $("settings-form");
   form.replaceChildren();
   if (!current) return;
+  const open = new Set(JSON.parse(localStorage.getItem("world-scan:settings-open") ?? "[]") as string[]);
+  const strategy = (current.settings.explore as Record<string, unknown>).strategy;
   let lastTitle = "";
+  let body = document.createElement("div");
   for (const f of FIELDS) {
+    if (f.strategy && f.strategy !== strategy) continue;
     const title = f.section ?? GROUP_TITLES[f.group] ?? f.group;
     if (title !== lastTitle) {
-      const h = document.createElement("h3");
-      h.textContent = title;
-      form.append(h);
+      const group = document.createElement("details");
+      group.open = open.has(title);
+      group.addEventListener("toggle", () => {
+        if (group.open) open.add(title);
+        else open.delete(title);
+        localStorage.setItem("world-scan:settings-open", JSON.stringify([...open]));
+      });
+      const summary = document.createElement("summary");
+      summary.textContent = title;
+      body = document.createElement("div");
+      body.className = "settings-group";
+      group.append(summary, body);
+      form.append(group);
       lastTitle = title;
     }
     const source = f.group === "_" ? current.settings : (current.settings[f.group] as Record<string, unknown>);
@@ -1245,7 +1576,7 @@ function renderSettings(): void {
     }
     label.htmlFor = input.id = `set-${f.group}-${f.key}`;
     input.addEventListener("change", () => void saveSetting(input));
-    form.append(label, input);
+    body.append(label, input);
   }
 }
 
@@ -1289,7 +1620,19 @@ async function saveSetting(input: SettingInput): Promise<void> {
     status.className = "muted error";
   }
   // Show the stored (clamped / normalised) value.
-  renderSettingValue(input);
+  if (input.dataset.key === "strategy") {
+    renderSettings(); // the other strategy has other fields
+    document.getElementById(input.id)?.focus();
+  } else renderSettingValue(input);
+  if (input.dataset.group === "explore") exploreSettingsChanged();
+}
+
+/** The coverage view and the spot follow some of the Explore settings. */
+function exploreSettingsChanged(): void {
+  colourCloud();
+  renderSpot();
+  updateButtons();
+  if (coverageOn) reloadPreview();
 }
 
 function renderSettingValue(input: SettingInput): void {
@@ -1461,6 +1804,7 @@ async function saveZones(): Promise<void> {
       body: JSON.stringify(current.zones),
     });
     current.zones = result.zones;
+    if (coverageOn) reloadPreview();
   } catch (error) {
     log((error as Error).message, "error");
     current = await api<Summary>(`/api/projects/${current.slug}`);
@@ -1500,8 +1844,10 @@ async function openProject(slug: string, reframe = true): Promise<void> {
     lastClickedShot = null;
     selectedZone = null;
     selectedStation = null;
+    selectSpot(null);
+    coverage = null;
   }
-  if (slug !== current?.slug && pickingFloor) setPickingFloor(false);
+  if (slug !== current?.slug && picking) setPicking(null);
   if (!slug) {
     current = null;
     localStorage.removeItem("world-scan:project");
@@ -1509,6 +1855,8 @@ async function openProject(slug: string, reframe = true): Promise<void> {
     drawStations([]);
     if (cloud) world.remove(cloud);
     cloud = null;
+    preview = null;
+    colourCloud();
   } else {
     current = await api<Summary>(`/api/projects/${slug}`);
     localStorage.setItem("world-scan:project", slug);
@@ -1528,51 +1876,72 @@ async function openProject(slug: string, reframe = true): Promise<void> {
 // Live reloads during a job are throttled: the preview can be large.
 let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleReload(): void {
-  if (reloadTimer || !current) return;
-  reloadTimer = setTimeout(async () => {
-    reloadTimer = null;
-    if (!current) return;
-    const slug = current.slug;
-    const next = await api<Summary>(`/api/projects/${slug}`);
-    if (current?.slug !== slug) return;
-    // Keep the local settings / zones: they may be mid-edit and are saved by their own requests.
-    current = { ...next, zones: current.zones, settings: current.settings };
-    applyOrigin(current);
-    drawStations(current.stations);
-    renderStats();
-    renderShots();
-    await loadPreview(slug, false);
-  }, 1500);
+  if (!current) return;
+  if (reloadTimer) {
+    if (job) return;
+    clearTimeout(reloadTimer);
+  }
+  reloadTimer = setTimeout(
+    () => {
+      reloadTimer = null;
+      reload().catch((e: unknown) => log((e as Error).message, "error"));
+    },
+    job ? 1500 : 0,
+  );
 }
 
-function connectEvents(): void {
+async function reload(): Promise<void> {
+  if (!current) return;
+  const slug = current.slug;
+  const next = await api<Summary>(`/api/projects/${slug}`);
+  if (current?.slug !== slug) return;
+  // Keep the local settings / zones: they may be mid-edit and are saved by their own requests.
+  current = { ...next, zones: current.zones, settings: current.settings };
+  applyOrigin(current);
+  drawStations(current.stations);
+  renderStats();
+  renderShots();
+  await loadPreview(slug, false);
+}
+
+function connectEvents(reconnected = false): void {
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/events`);
+  // Whatever happened while the connection was down was missed.
+  ws.onopen = () => reconnected && scheduleReload();
   ws.onmessage = (message) => {
     const event = JSON.parse(String(message.data)) as
       | { type: "log"; level: string; message: string }
       | { type: "job"; job: Job }
       | { type: "project"; slug: string };
-    if (event.type === "log") log(event.message, event.level);
-    else if (event.type === "job") {
-      const finished = job !== null && event.job === null;
-      job = event.job;
-      renderJob();
-      if (finished) {
-        void refreshProjects();
-        if (current) void openProject(current.slug, false);
+    if (event.type === "log") {
+      addLog(event.message, event.level);
+      if (event.level === "error") {
+        jobFailed = true;
+        toast(event.message, "error");
       }
-    } else if (event.type === "project" && event.slug === current?.slug) scheduleReload();
+    } else if (event.type === "job") setJob(event.job);
+    else if (event.slug === current?.slug) scheduleReload();
   };
-  ws.onclose = () => setTimeout(connectEvents, 1500);
+  ws.onclose = () => setTimeout(() => connectEvents(true), 1500);
+}
+
+/** Whether the camera API answers; null until the first check. */
+let apiOnline: boolean | null = null;
+
+function showApiStatus(text: string, ok: boolean, title = ""): void {
+  const pill = $("api-status");
+  pill.textContent = text;
+  pill.className = `pill ${ok ? "ok" : "bad"}`;
+  pill.title = title;
+  if (apiOnline === ok) return;
+  apiOnline = ok;
+  updateButtons();
 }
 
 async function pollStatus(): Promise<void> {
   try {
     const status = await api<{ apiError: string | null; pose: number[] | null; job: Job }>("/api/status");
-    const pill = $("api-status");
-    pill.textContent = status.apiError ? "API offline" : "API online";
-    pill.className = `pill ${status.apiError ? "bad" : "ok"}`;
-    pill.title = status.apiError ?? "";
+    showApiStatus(status.apiError ? "Camera offline" : "Camera online", !status.apiError, status.apiError ?? "");
     if (status.pose) {
       const [x, y, z, pitch, yaw] = status.pose as [number, number, number, number, number];
       const hadPose = livePose !== null;
@@ -1587,6 +1956,7 @@ async function pollStatus(): Promise<void> {
     }
   } catch {
     // Server restarting; try again next tick.
+    showApiStatus("World Scan server offline", false);
   }
   setTimeout(pollStatus, 500);
 }
@@ -1625,7 +1995,17 @@ action("btn-single", () => `/api/projects/${current!.slug}/capture-single`);
 action("btn-skybox", () => `/api/projects/${current!.slug}/skybox`);
 action("btn-explore", () => `/api/projects/${current!.slug}/explore`);
 action("btn-rebuild", () => `/api/projects/${current!.slug}/rebuild`);
-action("btn-stop", () => "/api/stop");
+$("btn-stop").addEventListener("click", async () => {
+  stopping = true;
+  updateButtons();
+  try {
+    await post("/api/stop");
+  } catch (error) {
+    stopping = false;
+    updateButtons();
+    log((error as Error).message, "error");
+  }
+});
 
 $("btn-select-all").addEventListener("click", () => {
   for (const shot of current?.captures ?? []) selectedShots.add(shot.id);
@@ -1644,6 +2024,7 @@ $("btn-reset-settings").addEventListener("click", async () => {
     const result = await post<{ settings: Settings; needsRebuild: boolean }>(`/api/projects/${current.slug}/settings/reset`);
     current.settings = result.settings;
     renderSettings();
+    exploreSettingsChanged();
     const status = $("settings-status");
     status.textContent = result.needsRebuild ? "Defaults restored · rebuild to apply" : "Defaults restored";
     status.className = "muted ok";
@@ -1654,6 +2035,7 @@ $("btn-reset-settings").addEventListener("click", async () => {
 $("btn-zone-include").addEventListener("click", () => addZone("include"));
 $("btn-zone-exclude").addEventListener("click", () => addZone("exclude"));
 
+updateButtons();
 connectEvents();
 void pollStatus();
 void refreshProjects().then(() => {

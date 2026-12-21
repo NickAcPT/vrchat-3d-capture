@@ -99,21 +99,21 @@ way to look.
 
 Each round:
 
-1. It samples *Parallax: spots tried per round* (300) spots from reachable
+1. It samples *Camera spots tried per plan* (300) spots from reachable
    space. That is seen free space connected to a station you placed (or a 360
    station), with a seen floor under every cell of the way, no lower than the
-   highest *Parallax: heights above floor*. Space seen out of a window or over
+   highest *Camera heights above floor*. Space seen out of a window or over
    an edge into the world's void has no floor, so it is never planned into.
    Reachable space is recomputed each round from the latest map; planned shots
    don't extend it themselves.
-2. It lifts each spot to every *Parallax: heights above floor* (0.4, 1.0, 1.6
+2. It lifts each spot to every *Camera heights above floor* (0.4, 1.0, 1.6
    and 2.3 m), staying *Clearance from surfaces* below any ceiling seen within
    that distance.
 3. From each, it traces about 800 rays and picks the direction whose view sees
    the most. That counts unexplored space (up to 1 m into it per ray) and nearby
    surfaces seen from a direction they haven't been seen from yet. A surface is
-   worth a third once it has been seen from *directions per surface before it
-   counts less* (5) directions.
+   worth a third once it has been seen from *Directions a surface needs* (5)
+   directions.
 4. It picks *Shots planned per round* (12) greedily, scoring each against what
    the earlier picks will already see, so the shots spread over positions and
    heights.
@@ -129,6 +129,39 @@ are the dots. A view whose frame had no HUD isn't planned again. Zones and
 with a window onto it (160 shots). No shot leaves the room. It sees 57% more
 surface cells up close than 360 stations do, and 5× as many from 3 or more
 directions.
+
+### Shoot this better
+
+Photographs one spot from directions it hasn't been seen from.
+
+1. Press **B** and click a surface, or just click one in the *Coverage* view.
+   The sphere shows which surfaces count (*Size of the spot*, 1 m radius).
+2. Press *Shoot 10 shots* (*Shots per spot*).
+
+It plans like Parallax Explore, but every shot points at the spot, from 0.8 m
+up to *Track viewing angles within* (5 m) away. It takes fewer shots when the
+spot has no new directions left, and plans again for shots that failed. The log
+says how many directions the spot was seen from before and after.
+
+The camera only goes where Parallax Explore would: free space with a seen floor,
+connected to a 360 or single photo you placed. If it can't reach the spot, take
+one of those nearby first. Zones apply too.
+
+## Coverage
+
+3DGS trains badly on surfaces seen from only one or two directions. *Coverage*
+(**V**) colours the cloud by how many of the 26 directions each surface was seen
+from, within *Track viewing angles within* (5 m):
+
+- red: none or one;
+- yellow: about half of what it needs;
+- green: at least *Directions a surface needs* (5);
+- grey: not counted, because it is outside the *Only explore here* boxes, inside
+  a *Keep out* box, or too far from anywhere the camera can go.
+
+The legend and the project's stats give the share of surfaces seen from 3 or
+more directions. The view updates while a job runs; the stats do so only while
+the view is on. Surfaces no shot has seen have no points, so they don't show.
 
 ## Explore zones
 
@@ -241,6 +274,9 @@ station values stay in Unity coordinates.
   camera. The camera is drawn as a green frustum over everything. When it's out
   of view, its tag sits at the edge pointing at it.
 - Click a station to delete it (**Del**).
+- **V** shows the coverage, and **B** picks a spot to shoot better. In the
+  coverage view a click picks a spot, so select boxes from their cards.
+- **?** lists all the controls.
 
 When the origin or floor moves, the view moves with the grid, so a grid you
 were looking at stays in view.

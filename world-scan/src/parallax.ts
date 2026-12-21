@@ -18,8 +18,8 @@
 //       - 1 per unknown cell it passes (finding new space), and
 //       - newAngleWeight for the nearby surface cell it hits, if that cell has
 //         never been seen from this ray's direction bin (26 bins, ~45° apart,
-//         including above / below). Cells already seen from targetViews
-//         directions count a third; nearer surfaces count more (more pixels).
+//         including above / below). Cells seen from few directions count most
+//         (see directionWeight); nearer surfaces count more (more pixels).
 //  3. Each spot's best direction is the camera orientation (from a fixed set
 //     of pitches and yaws) whose frustum, from the real FOV, holds the most
 //     ray value.
@@ -84,8 +84,18 @@ const PITCHES = [-70, -45, -20, 0, 20, 45, 70];
 const YAWS_AT_HORIZON = 16;
 /** Only rays this far inside the frustum count (the image edges are often cut by the HUD / grazing). */
 const FRUSTUM_MARGIN = 0.9;
-/** Weight of a new direction on a surface already seen from targetViews directions. */
+/**
+ * Weight of a new direction on a surface: most while it has been seen from less than half of
+ * targetViews directions, so the weakest surfaces go first, and least once it has them all.
+ * In the simulated room, 160 shots leave about a third fewer surfaces seen from a single
+ * direction than with the same weight up to targetViews, for a few less seen from 4 or more.
+ */
+const WEAK_WEIGHT = 2;
+const HALFWAY_WEIGHT = 0.6;
 const SATURATED_WEIGHT = 0.35;
+function directionWeight(directions: number, targetViews: number): number {
+  return directions * 2 < targetViews ? WEAK_WEIGHT : directions < targetViews ? HALFWAY_WEIGHT : SATURATED_WEIGHT;
+}
 /**
  * Unknown space only counts for this far along a ray (metres): beyond that it
  * is as likely to be behind a surface that hasn't been seen yet (or a wall
@@ -215,8 +225,8 @@ function traceRays(
           const mask = (map.views.get(key) ?? 0) | (overlay.bins.get(key) ?? 0);
           if (commit) overlay.bins.set(key, (overlay.bins.get(key) ?? 0) | bit);
           else if (!(mask & bit)) {
-            const saturation = popcount(mask) >= targetViews ? SATURATED_WEIGHT : 1;
-            value[i]! += settings.newAngleWeight * saturation * (1 - (0.4 * t) / settings.viewDistance);
+            const weight = directionWeight(popcount(mask), targetViews);
+            value[i]! += settings.newAngleWeight * weight * (1 - (0.4 * t) / settings.viewDistance);
             newAngles[i]!++;
           }
         }

@@ -111,9 +111,10 @@ Each round:
    that distance.
 3. From each, it traces about 800 rays and picks the direction whose view sees
    the most. That counts unexplored space (up to 1 m into it per ray) and nearby
-   surfaces seen from a direction they haven't been seen from yet. A surface is
-   worth a third once it has been seen from *Directions a surface needs* (5)
-   directions.
+   surfaces seen from a direction they haven't been seen from yet. The
+   weakest surfaces go first: a new direction counts double while a surface has
+   less than half of *Directions a surface needs* (5), then 0.6, and 0.35 once it
+   has them all.
 4. It picks *Shots planned per round* (12) greedily, scoring each against what
    the earlier picks will already see, so the shots spread over positions and
    heights.

@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { Coverage, coverageAround, NOT_COUNTED } from "./src/coverage.ts";
 import { DEFAULT_EXPLORE_SETTINGS, SpaceMap, type Zone } from "./src/explore.ts";
-import { DEG, length, sub, unityForward, type Quat, type Vec3 } from "./src/geometry.ts";
+import { cellFromKey, DEG, length, sub, unityForward, type Quat, type Vec3 } from "./src/geometry.ts";
 import { planViews, type Fov, type PlanTarget } from "./src/parallax.ts";
 
 const CELL = 0.2;
@@ -75,6 +75,16 @@ test("shots of a spot all point at it, from different directions, and stay in th
     from.add([to.x, to.y, to.z].map((c) => Math.round((c / distance) * 2)).join());
   }
   expect(from.size).toBeGreaterThanOrEqual(5);
+});
+
+test("explore goes for the weakest surfaces first", () => {
+  const map = room();
+  // The same number of new directions is left to see on both sides; the +x one has been seen from fewer.
+  for (const key of map.occupied.keys()) map.views.set(key, cellFromKey(key).ix < 0 ? 0b111 : 0b1);
+  const views = planViews(map, START, [START], FOV, settings, [], [], 1);
+  expect(views.length).toBe(10);
+  const towardsWeak = views.filter((v) => v.position.x + unityForward(v.pitch, v.yaw).x * 2 > 0);
+  expect(towardsWeak.length).toBeGreaterThanOrEqual(8);
 });
 
 test("a spot nothing can reach, or already seen from everywhere, gets no shots", () => {

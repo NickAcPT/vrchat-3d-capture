@@ -59,7 +59,7 @@ export type ExploreSettings = {
   maxShots: number;
   /** Parallax: stop when no shot would add at least this much gain. */
   minShotGain: number;
-  /** Parallax: a surface seen from this many directions is worth much less from another one. */
+  /** Directions a surface should be seen from: the fewer it has of them, the more another one is worth to Parallax. */
   targetViews: number;
   /** Parallax: candidate camera spots sampled from seen-free space per round. */
   candidates: number;

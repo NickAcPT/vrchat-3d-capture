@@ -33,8 +33,9 @@
 // A round's shots are taken, integrated into the space map, and the next
 // round is planned from the updated map.
 
-import { cellFromKey, cellKey, cellOf, DEG, length, sub, unityForward, type Vec3 } from "./geometry.ts";
-import { directionBin, hasClearance, ZoneRules, type ExploreSettings, type SpaceMap, type Zone } from "./explore.ts";
+import { cellKey, cellOf, DEG, length, sub, unityForward, type Vec3 } from "./geometry.ts";
+import { CellGrid } from "./cell-grid.ts";
+import { directionBin, FREE, hasClearance, OCCUPIED, ZoneRules, type ExploreSettings, type SpaceMap, type Zone } from "./explore.ts";
 
 export type PlannedView = {
   position: Vec3;
@@ -102,6 +103,9 @@ const RAYS: Vec3[] = (() => {
   return out;
 })();
 
+/** Per ray, the bit of the direction bin a surface it hits is seen from. */
+const RAY_BITS = RAYS.map((d) => 1 << directionBin({ x: -d.x, y: -d.y, z: -d.z }));
+
 type Orientation = { pitch: number; yaw: number; forward: Vec3; rays: Uint16Array };
 
 const orientationCache = new Map<string, Orientation[]>();
@@ -166,7 +170,9 @@ function traceRays(
   overlay: Overlay,
   commit?: Uint16Array,
 ): RayScores {
-  const step = map.cellSize * 0.75;
+  const s = map.cellSize;
+  const step = s * 0.75;
+  const cells = map.cells;
   const value = new Float32Array(RAY_COUNT);
   const unknown = new Uint16Array(RAY_COUNT);
   const newAngles = new Uint16Array(RAY_COUNT);
@@ -179,11 +185,13 @@ function traceRays(
     let unknownStart = -1;
     for (let t = step; t < settings.maxRayLength; t += step) {
       const q = { x: p.x + d.x * t, y: p.y + d.y * t, z: p.z + d.z * t };
-      const key = map.key(q);
-      if (map.occupied.has(key)) {
+      const ix = cellOf(q.x, s), iy = cellOf(q.y, s), iz = cellOf(q.z, s);
+      const flags = cells.get(ix, iy, iz);
+      if (flags & OCCUPIED) {
+        const key = cellKey(ix, iy, iz);
         if (t <= settings.viewDistance && !seen.has(key) && zones.wanted(q)) {
           seen.add(key);
-          const bit = 1 << directionBin({ x: -d.x, y: -d.y, z: -d.z });
+          const bit = RAY_BITS[i]!;
           const mask = (map.views.get(key) ?? 0) | (overlay.bins.get(key) ?? 0);
           if (commit) overlay.bins.set(key, (overlay.bins.get(key) ?? 0) | bit);
           else if (!(mask & bit)) {
@@ -195,9 +203,10 @@ function traceRays(
         break;
       }
       if (zones.blocked(q)) break;
-      if (map.free.has(key)) continue;
+      if (flags & FREE) continue;
       if (unknownStart < 0) unknownStart = t;
       else if (t - unknownStart > UNKNOWN_RUN) break;
+      const key = cellKey(ix, iy, iz);
       if (!seen.has(key) && !overlay.unknown.has(key) && zones.wanted(q)) {
         seen.add(key);
         if (commit) overlay.unknown.add(key);
@@ -252,6 +261,30 @@ function rng(seed: number): () => number {
   };
 }
 
+/** Cells the camera may be planned in, in the order they were reached, each with the height of the floor under it. */
+export class ReachedCells {
+  readonly ix: number[] = [];
+  readonly iy: number[] = [];
+  readonly iz: number[] = [];
+  /** Centre height of the floor cell under it. */
+  readonly floor: number[] = [];
+  private readonly grid = new CellGrid();
+
+  get size(): number {
+    return this.ix.length;
+  }
+  has(ix: number, iy: number, iz: number): boolean {
+    return this.grid.get(ix, iy, iz) !== 0;
+  }
+  add(ix: number, iy: number, iz: number, floor: number): void {
+    this.grid.set(ix, iy, iz, 1, true);
+    this.ix.push(ix);
+    this.iy.push(iy);
+    this.iz.push(iz);
+    this.floor.push(floor);
+  }
+}
+
 /**
  * Where a camera may be planned: seen-free cells connected (6-neighbour flood
  * fill through seen-free cells) to an anchor, every one of them standing over
@@ -264,8 +297,6 @@ function rng(seed: number): () => number {
  * window or over a balcony into a world's void has no floor under it, so the
  * fill stops there instead of leaking out (and rooftops or ledges seen only
  * through a window aren't connected to the inside by supported space).
- *
- * Returns cell key -> height of the floor under it (its cell's centre).
  */
 export function reachableSpace(
   map: SpaceMap,
@@ -273,57 +304,51 @@ export function reachableSpace(
   origin: Vec3,
   settings: Pick<ViewPlanSettings, "viewHeights" | "maxRadius">,
   zones: ZoneRules,
-): Map<number, number> {
+): ReachedCells {
   const s = map.cellSize;
+  const cells = map.cells;
   const maxGap = Math.max(0, ...settings.viewHeights) + s;
   const steps = Math.ceil(maxGap / s);
   const centre = (ix: number, iy: number, iz: number): Vec3 => ({ x: (ix + 0.5) * s, y: (iy + 0.5) * s, z: (iz + 0.5) * s });
-  const isFreeKey = (key: number) => map.free.has(key) && !map.occupied.has(key);
+  const isFree = (ix: number, iy: number, iz: number) => cells.get(ix, iy, iz) === FREE;
   /**
    * Height of the seen floor under a cell, or null when no surface has been seen
    * close enough below. (Cells in between may be unseen: depth rays are
    * sampled sparsely, so a column is rarely seen through in full.)
    */
   const floorUnder = (ix: number, iy: number, iz: number): number | null => {
-    for (let k = 1; k <= steps; k++) if (map.occupied.has(cellKey(ix, iy - k, iz))) return (iy - k + 0.5) * s;
+    for (let k = 1; k <= steps; k++) if (cells.get(ix, iy - k, iz) & OCCUPIED) return (iy - k + 0.5) * s;
     return null;
   };
-  const memo = new Map<number, number | null>();
-  const passable = (ix: number, iy: number, iz: number, key: number): number | null => {
-    let floor = memo.get(key);
-    if (floor !== undefined) return floor;
-    floor = null;
-    if (isFreeKey(key)) {
-      const c = centre(ix, iy, iz);
-      if (length(sub(c, origin)) <= settings.maxRadius && zones.allowed(c)) floor = floorUnder(ix, iy, iz);
-    }
-    memo.set(key, floor);
-    return floor;
+  /** The floor under a free cell, or null when the camera may not be there. */
+  const passable = (ix: number, iy: number, iz: number): number | null => {
+    const c = centre(ix, iy, iz);
+    return length(sub(c, origin)) <= settings.maxRadius && zones.allowed(c) ? floorUnder(ix, iy, iz) : null;
   };
 
-  const reached = new Map<number, number>();
-  const queue: number[] = [];
+  const reached = new ReachedCells();
+  /** Free cells found not passable, so they aren't worked out again from each neighbour. */
+  const rejected = new CellGrid();
   const visit = (ix: number, iy: number, iz: number) => {
-    const key = cellKey(ix, iy, iz);
-    if (reached.has(key)) return;
-    const floor = passable(ix, iy, iz, key);
-    if (floor === null) return;
-    reached.set(key, floor);
-    queue.push(key);
+    if (!isFree(ix, iy, iz) || reached.has(ix, iy, iz) || rejected.get(ix, iy, iz)) return;
+    const floor = passable(ix, iy, iz);
+    if (floor === null) rejected.set(ix, iy, iz, 1, true);
+    else reached.add(ix, iy, iz, floor);
   };
   for (const a of anchors) {
     const ix = cellOf(a.x, s), iy = cellOf(a.y, s), iz = cellOf(a.z, s);
     visit(ix, iy, iz);
     // A station held higher than the view heights: drop down its column to where it is supported.
-    if (!reached.has(cellKey(ix, iy, iz))) {
-      for (let y = iy - 1; isFreeKey(cellKey(ix, y, iz)); y--) {
+    if (!reached.has(ix, iy, iz)) {
+      for (let y = iy - 1; isFree(ix, y, iz); y--) {
         visit(ix, y, iz);
-        if (reached.has(cellKey(ix, y, iz))) break;
+        if (reached.has(ix, y, iz)) break;
       }
     }
   }
-  for (let head = 0; head < queue.length; head++) {
-    const { ix, iy, iz } = cellFromKey(queue[head]!);
+  // Cells are visited in the order they were added, so the list is also the flood fill's queue.
+  for (let head = 0; head < reached.size; head++) {
+    const ix = reached.ix[head]!, iy = reached.iy[head]!, iz = reached.iz[head]!;
     visit(ix + 1, iy, iz);
     visit(ix - 1, iy, iz);
     visit(ix, iy + 1, iz);
@@ -340,7 +365,7 @@ export function reachableSpace(
  */
 export function candidateSpots(
   map: SpaceMap,
-  reached: Map<number, number>,
+  reached: ReachedCells,
   settings: ViewPlanSettings,
   zones: ZoneRules,
   random: () => number,
@@ -351,13 +376,11 @@ export function candidateSpots(
   // How many base cells to sample so roughly `candidates` spots come out.
   const want = Math.max(1, Math.ceil(settings.candidates / Math.max(1, heights.length * 0.6)));
   const sample: Array<{ c: Vec3; floor: number }> = [];
-  let seenCount = 0;
-  for (const [key, floor] of reached) {
-    seenCount++;
-    const pick = sample.length < want ? sample.length : Math.floor(random() * seenCount);
+  for (let i = 0; i < reached.size; i++) {
+    const pick = sample.length < want ? sample.length : Math.floor(random() * (i + 1));
     if (pick >= want) continue;
-    const { ix, iy, iz } = cellFromKey(key);
-    sample[pick] = { c: { x: (ix + 0.5) * s, y: (iy + 0.5) * s, z: (iz + 0.5) * s }, floor };
+    const c = { x: (reached.ix[i]! + 0.5) * s, y: (reached.iy[i]! + 0.5) * s, z: (reached.iz[i]! + 0.5) * s };
+    sample[pick] = { c, floor: reached.floor[i]! };
   }
   const spots: Vec3[] = [];
   const taken = new Set<number>();
@@ -372,7 +395,7 @@ export function candidateSpots(
       for (let dx = -reach; dx <= reach; dx++) {
         for (let dz = -reach; dz <= reach; dz++) {
           if (Math.hypot(dx, dz) > reach) continue;
-          if (map.occupied.has(cellKey(ix + dx, iy, iz + dz))) return (iy + 0.5) * s;
+          if (map.cells.get(ix + dx, iy, iz + dz) & OCCUPIED) return (iy + 0.5) * s;
         }
       }
     }
@@ -386,7 +409,7 @@ export function candidateSpots(
       if (y <= floor + settings.clearance) continue;
       const p = { x: c.x, y, z: c.z };
       const key = map.key(p);
-      if (taken.has(key) || !reached.has(key) || !zones.allowed(p) || !hasClearance(map, p, settings.clearance)) continue;
+      if (taken.has(key) || !reached.has(cellOf(p.x, s), cellOf(p.y, s), cellOf(p.z, s)) || !zones.allowed(p) || !hasClearance(map, p, settings.clearance)) continue;
       taken.add(key);
       spots.push(p);
     }

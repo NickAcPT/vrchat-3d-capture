@@ -11,7 +11,8 @@
 // stations out of walls and closed-off voids.
 
 import type { LidarFrame } from "../../extract-frames-to-colmap.ts";
-import { cameraToUnity, cellKey, cellOf, DEG, length, sub, type Vec3 } from "./geometry.ts";
+import { CellGrid } from "./cell-grid.ts";
+import { cameraToUnity, cellFromKey, cellKey, cellOf, DEG, length, sub, type Vec3 } from "./geometry.ts";
 import type { CaptureView } from "./pointcloud.ts";
 
 export type ExploreSettings = {
@@ -186,11 +187,14 @@ export class ZoneRules {
     this.excludeBoxes = this.exclude.map(compileZone);
   }
   blocked(p: Vec3): boolean {
-    return this.excludeBoxes.some((z) => insideCompiled(z, p));
+    // Plain loops: these run for every ray step.
+    for (const z of this.excludeBoxes) if (insideCompiled(z, p)) return true;
+    return false;
   }
   /** Inside an include zone, or there are none. */
   wanted(p: Vec3): boolean {
-    return this.includeBoxes.length === 0 || this.includeBoxes.some((z) => insideCompiled(z, p));
+    for (const z of this.includeBoxes) if (insideCompiled(z, p)) return true;
+    return this.includeBoxes.length === 0;
   }
   allowed(p: Vec3): boolean {
     return this.wanted(p) && !this.blocked(p);
@@ -212,6 +216,10 @@ export function directionBin(d: Vec3): number {
 const MAP_FORMAT = -4;
 const BINS = 26;
 
+/** SpaceMap.cells flags. */
+export const FREE = 1;
+export const OCCUPIED = 2;
+
 /**
  * Counts rather than sets, so a capture can be taken back out exactly (deleting
  * shots subtracts them instead of rebuilding everything). A cell is occupied /
@@ -219,9 +227,11 @@ const BINS = 26;
  */
 export class SpaceMap {
   /** Surface cell -> number of depth hits in it. */
-  readonly occupied = new Map<number, number>();
+  readonly occupied: ReadonlyMap<number, number> = new Map<number, number>();
   /** Cell -> number of ray steps that passed through it. */
-  readonly free = new Map<number, number>();
+  readonly free: ReadonlyMap<number, number> = new Map<number, number>();
+  /** FREE / OCCUPIED flags per cell: which of the two maps above hold it, for fast lookups. Kept in step by setCount. */
+  readonly cells = new CellGrid();
   /** Surface cell -> bitmask of directionBin()s (surface towards camera) it was seen from up close. */
   readonly views = new Map<number, number>();
   /** Surface cell -> per-bin count behind `views`. */
@@ -246,10 +256,20 @@ export class SpaceMap {
     return cellKey(cellOf(p.x, s), cellOf(p.y, s), cellOf(p.z, s));
   }
 
-  private static bump(map: Map<number, number>, key: number, delta: number): void {
-    const v = (map.get(key) ?? 0) + delta;
-    if (v > 0) map.set(key, v);
+  /** The only place `occupied` and `free` change, so `cells` always matches them. */
+  private setCount(flag: typeof FREE | typeof OCCUPIED, key: number, before: number, after: number): void {
+    const map = (flag === FREE ? this.free : this.occupied) as Map<number, number>;
+    if (after > 0) map.set(key, after);
     else map.delete(key);
+    if (after > 0 !== before > 0) {
+      const { ix, iy, iz } = cellFromKey(key);
+      this.cells.set(ix, iy, iz, flag, after > 0);
+    }
+  }
+
+  private bump(flag: typeof FREE | typeof OCCUPIED, key: number, delta: number): void {
+    const before = (flag === FREE ? this.free : this.occupied).get(key) ?? 0;
+    this.setCount(flag, key, before, before + delta);
   }
 
   private bumpView(key: number, bin: number, delta: number): void {
@@ -269,18 +289,22 @@ export class SpaceMap {
     }
   }
 
+  /** FREE / OCCUPIED flags of the cell holding `p`. */
+  private flags(p: Vec3): number {
+    const s = this.cellSize;
+    return this.cells.get(cellOf(p.x, s), cellOf(p.y, s), cellOf(p.z, s));
+  }
+
   isOccupied(p: Vec3): boolean {
-    return this.occupied.has(this.key(p));
+    return (this.flags(p) & OCCUPIED) !== 0;
   }
 
   isFree(p: Vec3): boolean {
-    const key = this.key(p);
-    return this.free.has(key) && !this.occupied.has(key);
+    return this.flags(p) === FREE;
   }
 
   isUnknown(p: Vec3): boolean {
-    const key = this.key(p);
-    return !this.free.has(key) && !this.occupied.has(key);
+    return this.flags(p) === 0;
   }
 
   /** Adds a capture's depth (sign +1), or takes exactly that back out (sign -1). */
@@ -307,13 +331,13 @@ export class SpaceMap {
         if (Number.isFinite(hit) && hit <= maxRayLength * 2) {
           const surface = cameraToUnity(photoPos, photoRot, { x: dir.x * d, y: dir.y * d, z: d });
           const key = this.key(surface);
-          SpaceMap.bump(this.occupied, key, sign);
+          this.bump(OCCUPIED, key, sign);
           if (hit <= viewDistance) this.bumpView(key, directionBin(sub(photoPos, surface)), sign);
         }
         const carve = Math.min(hit - this.cellSize, maxRayLength);
         for (let t = 0; t < carve; t += step) {
           const z = t / dirLen;
-          SpaceMap.bump(this.free, this.key(cameraToUnity(photoPos, photoRot, { x: dir.x * z, y: dir.y * z, z })), sign);
+          this.bump(FREE, this.key(cameraToUnity(photoPos, photoRot, { x: dir.x * z, y: dir.y * z, z })), sign);
         }
       }
     }
@@ -326,18 +350,18 @@ export class SpaceMap {
     const step = this.cellSize * 0.25;
     for (let t = 0; t <= distance + 1e-9; t += step) {
       const f = distance > 0 ? t / distance : 0;
-      SpaceMap.bump(this.free, this.key({ x: a.x + delta.x * f, y: a.y + delta.y * f, z: a.z + delta.z * f }), sign);
+      this.bump(FREE, this.key({ x: a.x + delta.x * f, y: a.y + delta.y * f, z: a.z + delta.z * f }), sign);
     }
   }
 
   /** Marks a surface cell (tests / tools). */
   addOccupied(p: Vec3): void {
-    SpaceMap.bump(this.occupied, this.key(p), 1);
+    this.bump(OCCUPIED, this.key(p), 1);
   }
 
   /** Marks a free cell (tests / tools). */
   addFree(p: Vec3): void {
-    SpaceMap.bump(this.free, this.key(p), 1);
+    this.bump(FREE, this.key(p), 1);
   }
 
   // Format -4: f64 [-4, cellSize, nOccupied, nFree, nViews], f64 keys (occupied, free,
@@ -380,8 +404,8 @@ export class SpaceMap {
     const occupiedCounts = new Uint32Array(copy, offset, nOcc!); offset += nOcc! * 4;
     const freeCounts = new Uint32Array(copy, offset, nFree!); offset += nFree! * 4;
     const viewCounts = new Uint16Array(copy, offset, nViews! * BINS);
-    for (let i = 0; i < nOcc!; i++) map.occupied.set(occupiedKeys[i]!, occupiedCounts[i]!);
-    for (let i = 0; i < nFree!; i++) map.free.set(freeKeys[i]!, freeCounts[i]!);
+    for (let i = 0; i < nOcc!; i++) map.setCount(OCCUPIED, occupiedKeys[i]!, 0, occupiedCounts[i]!);
+    for (let i = 0; i < nFree!; i++) map.setCount(FREE, freeKeys[i]!, 0, freeCounts[i]!);
     for (let i = 0; i < nViews!; i++) {
       const counts = viewCounts.slice(i * BINS, (i + 1) * BINS);
       let mask = 0;

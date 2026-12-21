@@ -63,6 +63,12 @@ export type ExploreSettings = {
   targetViews: number;
   /** Parallax: candidate camera spots sampled from seen-free space per round. */
   candidates: number;
+
+  // --- "Shoot this better" (a spot picked in the viewer) ----------------------
+  /** Shots taken of the spot. */
+  spotShots: number;
+  /** Surfaces within this distance of the picked point are the ones to see from new directions (metres). */
+  spotRadius: number;
 };
 
 export type ExploreStrategy = "panorama" | "parallax";
@@ -90,6 +96,8 @@ export const DEFAULT_EXPLORE_SETTINGS: ExploreSettings = {
   minShotGain: 20,
   targetViews: 5,
   candidates: 300,
+  spotShots: 10,
+  spotRadius: 1,
 };
 
 /**
@@ -239,6 +247,9 @@ export class SpaceMap {
   /** False for maps saved in an older format: they need a rebuild. */
   hasViews = true;
 
+  /** Goes up with every change, so what was worked out from the map can be kept until then. */
+  revision = 0;
+
   constructor(readonly cellSize: number) {}
 
   /** Bitmask of directions the surface cell at `p` has been seen from. */
@@ -316,6 +327,7 @@ export class SpaceMap {
     viewDistance: number,
     sign: 1 | -1 = 1,
   ): void {
+    this.revision++;
     const { width, height, depth } = frame;
     const { k, photoPos, photoRot } = view;
     const step = this.cellSize * 0.5;
@@ -345,6 +357,7 @@ export class SpaceMap {
 
   /** Marks every cell along a -> b as seen-through free space (sign -1 takes it back). */
   carveSegment(a: Vec3, b: Vec3, sign: 1 | -1 = 1): void {
+    this.revision++;
     const delta = sub(b, a);
     const distance = length(delta);
     const step = this.cellSize * 0.25;

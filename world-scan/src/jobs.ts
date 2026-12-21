@@ -17,17 +17,18 @@ import {
   type UserCameraPose,
 } from "./api.ts";
 import { decodePool } from "./decode-pool.ts";
+import { coverageAround } from "./coverage.ts";
 import { chooseNextStation, describeRejects, ZoneRules, type RejectStats } from "./explore.ts";
 import { unityForward } from "./geometry.ts";
 import { chooseLidarColours, getSoftColours, setSoftColours } from "./lidar-colours.ts";
-import { planViews, tourOrder, type AvoidView, type Fov, type PlannedView, type PlanStats } from "./parallax.ts";
+import { planViews, tourOrder, type AvoidView, type Fov, type PlannedView, type PlanStats, type PlanTarget } from "./parallax.ts";
 import type { Vec3 } from "./geometry.ts";
 import { panoramaOrientations, poseAt } from "./plan.ts";
 import { SKYBOX_CAMERA_PARAMETERS, SKYBOX_FACES, stitchEquirect, type SkyboxFace } from "./skybox.ts";
-import { BadFrameError, HudMissingError, normalizeBrackets, Project, StaleFrameError, type ExposureBracket, type StationKind } from "./project.ts";
+import { BadFrameError, HudMissingError, normalizeBrackets, Project, StaleFrameError, type CaptureRecord, type ExposureBracket, type StationKind } from "./project.ts";
 import { ROI_FILE, type RoiResult } from "./roi.ts";
 
-export type JobKind = "360" | "single" | "explore" | "rebuild" | "delete" | "depths" | "export" | "skybox" | "masks";
+export type JobKind = "360" | "single" | "explore" | "rebuild" | "delete" | "depths" | "export" | "skybox" | "masks" | "improve";
 
 export type ScanEvent =
   | { type: "log"; level: "info" | "warn" | "error"; message: string; t: number }
@@ -43,7 +44,7 @@ export type JobStatus = {
 };
 
 /** Jobs that add shots: those get their subject masks after them. */
-const MASKS_AFTER: ReadonlySet<JobKind> = new Set(["360", "single", "explore"]);
+const MASKS_AFTER: ReadonlySet<JobKind> = new Set(["360", "single", "explore", "improve"]);
 
 const TOGGLE_SETTLE_MS = 600;
 const CAPTURE_ATTEMPTS = 3;
@@ -51,6 +52,8 @@ const CAPTURE_ATTEMPTS = 3;
 const MIN_HEIGHT_GAP = 0.1;
 /** A station stops after this many shots in a row fail even after retries. */
 const MAX_FAILED_IN_A_ROW = 5;
+/** "Shoot this better" plans again for the shots that didn't come out, at most this many times in all. */
+const MAX_SPOT_ROUNDS = 3;
 
 /** Errors that only spoil one shot; anything else (API down, decode crash) stops the job. */
 function isShotError(error: unknown): boolean {
@@ -580,13 +583,11 @@ export class Scanner {
       }
       const last = project.state.captures.at(-1);
       if (!last) throw new Error("No captures to plan from");
-      const fov: Fov = { hfov: 2 * Math.atan(last.width / 2 / last.k.fx), vfov: 2 * Math.atan(last.height / 2 / last.k.fy) };
+      const fov = photoFov(last);
       this.update({ progress: { done: shots, total: maxShots }, message: `Planning round ${round}` });
       await Bun.sleep(0); // let the status reach the UI before the (CPU-bound) planning
       const stats: PlanStats = { reachable: 0, sampled: 0, candidates: 0, bestGain: 0, ms: 0 };
-      // Stations you placed and 360s anchor reachable space (planned shots never do).
-      const anchors = project.state.stations.filter((s) => !s.views).map((s) => s.position);
-      const plan = planViews(project.space, project.stationPositions()[0]!, anchors, fov, settings, project.state.zones ?? [], avoid, Date.now(), stats);
+      const plan = planViews(project.space, project.stationPositions()[0]!, project.anchorPositions(), fov, settings, project.state.zones ?? [], avoid, Date.now(), stats);
       if (!plan.length) {
         this.log(
           stats.reachable === 0
@@ -620,6 +621,69 @@ export class Scanner {
       }
       if (taken === 0) this.log(`${label}: no usable shot; planning around them`, "warn");
     }
+  }
+
+  /**
+   * "Shoot this better": shots of one spot (Unity world) from directions it hasn't been
+   * seen from, planned like Parallax Explore's but all pointing at it.
+   */
+  runImprove(project: Project, center: Vec3): void {
+    const { spotShots, spotRadius } = project.state.settings.explore;
+    this.start("improve", project, async (signal) => {
+      const target: PlanTarget = { center, radius: spotRadius };
+      const at = `(${center.x.toFixed(2)}, ${center.y.toFixed(2)}, ${center.z.toFixed(2)})`;
+      const avoid: AvoidView[] = [];
+      const stats: PlanStats = { reachable: 0, sampled: 0, candidates: 0, bestGain: 0, ms: 0 };
+      const plan = async (shots: number): Promise<PlannedView[]> => {
+        const last = project.state.captures.at(-1);
+        if (!last) throw new Error("No shots yet to plan from: take a 360° or a single photo first");
+        await Bun.sleep(0); // let the status reach the UI before the (CPU-bound) planning
+        const explore = project.state.settings.explore;
+        // A spot is a small part of a view, so it never adds up to what a whole Explore shot must.
+        const settings = { ...explore, shotsPerRound: shots, minShotGain: Math.min(explore.minShotGain, explore.newAngleWeight) };
+        const views = planViews(project.space, project.stationPositions()[0]!, project.anchorPositions(), photoFov(last), settings, project.state.zones ?? [], avoid, Date.now(), stats, target);
+        return tourOrder(views, last.photoPos);
+      };
+
+      // Planned before the avatar or the camera is touched: there may be nothing to shoot.
+      this.update({ progress: { done: 0, total: spotShots }, message: "Planning" });
+      let views = await plan(spotShots);
+      if (!views.length) {
+        throw new Error(
+          stats.reachable === 0
+            ? "Can't plan shots: no floor has been seen under any 360° or single photo you placed. Take a 360° near the spot first"
+            : stats.candidates === 0
+              ? `Can't reach the spot at ${at}: there is no known free space with a floor under it within ${project.state.settings.explore.viewDistance} m. Take a 360° or a single photo near it first`
+              : `Nothing to add at ${at}: it has been seen from every direction the camera can reach`,
+        );
+      }
+      const before = coverageAround(project.space, center, spotRadius);
+      await this.withLidar(project, async () => {
+        const station = project.addStation("explore", views[0]!.position, true);
+        let taken = 0;
+        try {
+          for (let round = 1; views.length && !signal.aborted; round++) {
+            this.log(`Shooting the spot at ${at}: ${views.length} shot${views.length === 1 ? "" : "s"} from new directions`);
+            const start = taken;
+            const result = await this.shootViews(project, views, station.id, signal, (n) =>
+              this.update({ progress: { done: start + n, total: start + views.length }, message: `Spot: ${start + n}/${start + views.length}` }),
+            );
+            taken += result.taken;
+            avoid.push(...result.failed);
+            if (!result.failed.length || round >= MAX_SPOT_ROUNDS || signal.aborted) break;
+            views = await plan(result.failed.length);
+          }
+        } finally {
+          const after = coverageAround(project.space, center, spotRadius);
+          this.log(
+            `Spot at ${at}: ${taken} shot${taken === 1 ? "" : "s"} taken, surfaces within ${spotRadius} m seen from ` +
+              `${after.directions.toFixed(1)} directions on average (was ${before.directions.toFixed(1)})`,
+            taken ? "info" : "warn",
+          );
+          await this.finish(project);
+        }
+      });
+    });
   }
 
   /**
@@ -803,6 +867,11 @@ export class Scanner {
       await this.finish(project);
     });
   }
+}
+
+/** Field of view of a stored photo. */
+function photoFov(shot: Pick<CaptureRecord, "width" | "height" | "k">): Fov {
+  return { hfov: 2 * Math.atan(shot.width / 2 / shot.k.fx), vfov: 2 * Math.atan(shot.height / 2 / shot.k.fy) };
 }
 
 function seconds(since: number): string {

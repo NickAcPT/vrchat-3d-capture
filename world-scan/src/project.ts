@@ -17,6 +17,7 @@ import {
 } from "../../extract-frames-to-colmap.ts";
 import type { UserCameraPose } from "./api.ts";
 import { scansRoot } from "./args.ts";
+import { Coverage } from "./coverage.ts";
 import { decodePool } from "./decode-pool.ts";
 import { DEFAULT_EXPLORE_SETTINGS, SpaceMap, zoneRotation, type ExploreSettings, type Zone } from "./explore.ts";
 import { DEG, length, rotate, sub, unityForward, type Quat, type Vec3 } from "./geometry.ts";
@@ -422,6 +423,26 @@ export class Project {
 
   stationPositions(): Vec3[] {
     return this.state.stations.map((s) => s.position);
+  }
+
+  /** Stations you placed and 360s: what reachable space is connected to (planned shots never are). */
+  anchorPositions(): Vec3[] {
+    return this.state.stations.filter((s) => !s.views).map((s) => s.position);
+  }
+
+  private coverageCache: { space: SpaceMap; key: string; coverage: Coverage } | null = null;
+
+  /** How well the surfaces have been photographed; worked out again only when something it depends on changed. */
+  coverage(): Coverage {
+    const { viewHeights, maxRadius, viewDistance } = this.state.settings.explore;
+    const zones = this.state.zones ?? [];
+    const anchors = this.anchorPositions();
+    const key = JSON.stringify([this.space.revision, viewHeights, maxRadius, viewDistance, zones, anchors]);
+    if (this.coverageCache?.space !== this.space || this.coverageCache.key !== key) {
+      const origin = this.stationPositions()[0] ?? { x: 0, y: 0, z: 0 };
+      this.coverageCache = { space: this.space, key, coverage: new Coverage(this.space, anchors, origin, { viewHeights, maxRadius, viewDistance }, zones) };
+    }
+    return this.coverageCache.coverage;
   }
 
   /**

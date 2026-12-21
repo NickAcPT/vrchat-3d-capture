@@ -3,7 +3,7 @@ import { API_BASE_URL, getPose } from "./api.ts";
 import { PORT_FLAG, scansRoot } from "./args.ts";
 import { Scanner, type ScanEvent } from "./jobs.ts";
 import { previewBuffer } from "./pointcloud.ts";
-import { DEFAULT_EXPLORE_SETTINGS, EXPLORE_STRATEGIES, zoneRotation, type Zone } from "./explore.ts";
+import { DEFAULT_EXPLORE_SETTINGS, EXPLORE_STRATEGIES, ZoneRules, zoneRotation, type Zone } from "./explore.ts";
 import { DEFAULT_OUTPUT_SETTINGS, DEPTH_FORMATS, IMAGE_FORMATS, ORIGIN_MODES } from "./outputs.ts";
 import { DEFAULT_SKYBOX_SETTINGS } from "./skybox.ts";
 import { isSubjectZone } from "./subject-mask.ts";
@@ -168,6 +168,8 @@ const server = Bun.serve({
           s.explore.maxShots = Math.max(1, Math.round(s.explore.maxShots));
           s.explore.targetViews = Math.min(26, Math.max(1, Math.round(s.explore.targetViews)));
           s.explore.candidates = Math.min(3000, Math.max(20, Math.round(s.explore.candidates)));
+          s.explore.spotShots = Math.min(100, Math.max(1, Math.round(s.explore.spotShots)));
+          s.explore.spotRadius = Math.min(5, Math.max(0.2, s.explore.spotRadius));
           if (!s.panorama.heights.length) s.panorama.heights = [0];
           s.hdr.brackets = normalizeBrackets(s.hdr.brackets);
           if (s.skybox.position.length !== 3) s.skybox.position = [...DEFAULT_SKYBOX_SETTINGS.position];
@@ -252,10 +254,17 @@ const server = Bun.serve({
         }),
     },
 
+    // With coverage=1: a byte more per point (directions seen from, 255 = not counted), and a summary in x-coverage.
     "/api/projects/:slug/preview.bin": (req) =>
       handle(() => {
-        const max = Math.min(2_000_000, Number(new URL(req.url).searchParams.get("max") ?? 400_000));
-        return new Response(previewBuffer(project(req.params.slug).cloud, max), { headers: { "content-type": "application/octet-stream" } });
+        const query = new URL(req.url).searchParams;
+        const max = Math.min(2_000_000, Number(query.get("max") ?? 400_000));
+        const p = project(req.params.slug);
+        const headers: Record<string, string> = { "content-type": "application/octet-stream" };
+        if (query.get("coverage") !== "1") return new Response(previewBuffer(p.cloud, max), { headers });
+        const coverage = p.coverage();
+        headers["x-coverage"] = JSON.stringify(coverage.summary);
+        return new Response(previewBuffer(p.cloud, max, (at) => coverage.directions(at)), { headers });
       }),
 
     "/api/projects/:slug/capture-360": {
@@ -279,6 +288,20 @@ const server = Bun.serve({
     },
     "/api/projects/:slug/explore": {
       POST: (req) => handle(() => (scanner.runExplore(project(req.params.slug)), Response.json({ started: true }))),
+    },
+    // Body: { point: {x, y, z} } (Unity world): shoot the surfaces around it from new directions.
+    "/api/projects/:slug/improve": {
+      POST: (req) =>
+        handle(async () => {
+          const p = project(req.params.slug);
+          const body = (await req.json()) as { point?: unknown };
+          const point = parseVec(body.point, "point", "Spot");
+          const zones = new ZoneRules(p.state.zones ?? []);
+          if (zones.blocked(point)) throw new Error('That spot is inside a "Keep out" box');
+          if (!zones.wanted(point)) throw new Error('That spot is outside the "Only explore here" boxes');
+          scanner.runImprove(p, point);
+          return Response.json({ started: true });
+        }),
     },
     "/api/projects/:slug/masks": {
       POST: (req) => handle(() => (scanner.runMasks(project(req.params.slug)), Response.json({ started: true }))),

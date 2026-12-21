@@ -24,6 +24,13 @@ export function length(v: Vec3): number {
   return Math.hypot(v.x, v.y, v.z);
 }
 
+/** Number of set bits. */
+export function popcount(v: number): number {
+  let n = 0;
+  for (; v; v &= v - 1) n++;
+  return n;
+}
+
 /** Unity forward (+Z) for a camera at the given pitch (+ = down) and yaw, in degrees. */
 export function unityForward(pitchDeg: number, yawDeg: number): Vec3 {
   const p = pitchDeg * DEG;

@@ -33,7 +33,7 @@
 // A round's shots are taken, integrated into the space map, and the next
 // round is planned from the updated map.
 
-import { cellKey, cellOf, DEG, length, sub, unityForward, type Vec3 } from "./geometry.ts";
+import { cellKey, cellOf, DEG, length, popcount, sub, unityForward, type Vec3 } from "./geometry.ts";
 import { CellGrid } from "./cell-grid.ts";
 import { directionBin, FREE, hasClearance, OCCUPIED, ZoneRules, type ExploreSettings, type SpaceMap, type Zone } from "./explore.ts";
 
@@ -69,6 +69,12 @@ export type Fov = { hfov: number; vfov: number };
 /** A view that failed (e.g. no HUD in the frame): the same spot and direction isn't planned again. */
 export type AvoidView = { position: Vec3; pitch: number; yaw: number };
 
+/**
+ * "Shoot this better": plan only for the surfaces within `radius` of `center`. Every camera
+ * points at the centre, from where it is within viewDistance.
+ */
+export type PlanTarget = { center: Vec3; radius: number };
+
 export type PlanStats = { reachable: number; sampled: number; candidates: number; bestGain: number; ms: number };
 
 const RAY_COUNT = 800;
@@ -89,6 +95,10 @@ const UNKNOWN_RUN = 1.0;
 /** A failed view blocks directions within this angle from spots within AVOID_RADIUS. */
 const AVOID_COS = Math.cos(35 * DEG);
 const AVOID_RADIUS = 0.75;
+/** A target isn't shot from closer than this (metres): so near, a photo shows little of what is around it. */
+const MIN_TARGET_DISTANCE = 0.8;
+/** Steepest pitch used to point at a target: straight up / down leaves the yaw undefined. */
+const MAX_TARGET_PITCH = 85;
 
 const RAYS: Vec3[] = (() => {
   // Fibonacci sphere: near-uniform directions.
@@ -121,24 +131,39 @@ export function orientations(fov: Fov): Orientation[] {
   for (const pitch of PITCHES) {
     const count = Math.max(4, Math.round(YAWS_AT_HORIZON * Math.cos(pitch * DEG)));
     const stagger = (PITCHES.indexOf(pitch) % 2) * (180 / count);
-    for (let i = 0; i < count; i++) {
-      const yaw = (stagger + (i * 360) / count) % 360;
-      const f = unityForward(pitch, yaw);
-      const right = { x: Math.cos(yaw * DEG), y: 0, z: -Math.sin(yaw * DEG) };
-      const up = { x: f.y * right.z - f.z * right.y, y: f.z * right.x - f.x * right.z, z: f.x * right.y - f.y * right.x };
-      const rays: number[] = [];
-      RAYS.forEach((d, idx) => {
-        const z = d.x * f.x + d.y * f.y + d.z * f.z;
-        if (z <= 0) return;
-        const x = d.x * right.x + d.y * right.y + d.z * right.z;
-        const y = d.x * up.x + d.y * up.y + d.z * up.z;
-        if (Math.abs(x / z) <= tanX && Math.abs(y / z) <= tanY) rays.push(idx);
-      });
-      out.push({ pitch, yaw, forward: f, rays: Uint16Array.from(rays) });
-    }
+    for (let i = 0; i < count; i++) out.push(orientation(pitch, (stagger + (i * 360) / count) % 360, tanX, tanY));
   }
   orientationCache.set(cacheKey, out);
   return out;
+}
+
+/** An orientation and the RAYS inside its frustum. */
+function orientation(pitch: number, yaw: number, tanX: number, tanY: number): Orientation {
+  const f = unityForward(pitch, yaw);
+  const right = { x: Math.cos(yaw * DEG), y: 0, z: -Math.sin(yaw * DEG) };
+  const up = { x: f.y * right.z - f.z * right.y, y: f.z * right.x - f.x * right.z, z: f.x * right.y - f.y * right.x };
+  const rays: number[] = [];
+  RAYS.forEach((d, idx) => {
+    const z = d.x * f.x + d.y * f.y + d.z * f.z;
+    if (z <= 0) return;
+    const x = d.x * right.x + d.y * right.y + d.z * right.z;
+    const y = d.x * up.x + d.y * up.y + d.z * up.z;
+    if (Math.abs(x / z) <= tanX && Math.abs(y / z) <= tanY) rays.push(idx);
+  });
+  return { pitch, yaw, forward: f, rays: Uint16Array.from(rays) };
+}
+
+/** The orientation at `p` that points at `at`. */
+function orientationTowards(p: Vec3, at: Vec3, fov: Fov): Orientation {
+  const d = sub(at, p);
+  const pitch = Math.atan2(-d.y, Math.hypot(d.x, d.z)) / DEG;
+  const yaw = (Math.atan2(d.x, d.z) / DEG + 360) % 360;
+  return orientation(
+    Math.max(-MAX_TARGET_PITCH, Math.min(MAX_TARGET_PITCH, pitch)),
+    yaw,
+    Math.tan(fov.hfov / 2) * FRUSTUM_MARGIN,
+    Math.tan(fov.vfov / 2) * FRUSTUM_MARGIN,
+  );
 }
 
 /** What the views picked so far this round would see. */
@@ -150,17 +175,11 @@ class Overlay {
   version = 0;
 }
 
-function popcount(v: number): number {
-  let n = 0;
-  for (; v; v &= v - 1) n++;
-  return n;
-}
-
 type RayScores = { value: Float32Array; unknown: Uint16Array; newAngles: Uint16Array };
 
 /**
  * Traces every ray from `p` and scores it. With `commit`, instead adds what
- * the rays in `commit` see to the overlay.
+ * the rays in `commit` see to the overlay. With `target`, only its surfaces count.
  */
 function traceRays(
   map: SpaceMap,
@@ -169,6 +188,7 @@ function traceRays(
   zones: ZoneRules,
   overlay: Overlay,
   commit?: Uint16Array,
+  target?: PlanTarget,
 ): RayScores {
   const s = map.cellSize;
   const step = s * 0.75;
@@ -189,7 +209,7 @@ function traceRays(
       const flags = cells.get(ix, iy, iz);
       if (flags & OCCUPIED) {
         const key = cellKey(ix, iy, iz);
-        if (t <= settings.viewDistance && !seen.has(key) && zones.wanted(q)) {
+        if (t <= settings.viewDistance && !seen.has(key) && zones.wanted(q) && (!target || length(sub(q, target.center)) <= target.radius)) {
           seen.add(key);
           const bit = RAY_BITS[i]!;
           const mask = (map.views.get(key) ?? 0) | (overlay.bins.get(key) ?? 0);
@@ -207,7 +227,7 @@ function traceRays(
       if (unknownStart < 0) unknownStart = t;
       else if (t - unknownStart > UNKNOWN_RUN) break;
       const key = cellKey(ix, iy, iz);
-      if (!seen.has(key) && !overlay.unknown.has(key) && zones.wanted(q)) {
+      if (!target && !seen.has(key) && !overlay.unknown.has(key) && zones.wanted(q)) {
         seen.add(key);
         if (commit) overlay.unknown.add(key);
         else {
@@ -220,7 +240,7 @@ function traceRays(
   return { value, unknown, newAngles };
 }
 
-type Scored = { position: Vec3; view: PlannedView | null; version: number };
+type Scored = { position: Vec3; best: { view: PlannedView; rays: Uint16Array } | null; version: number };
 
 function bestView(
   map: SpaceMap,
@@ -230,10 +250,11 @@ function bestView(
   overlay: Overlay,
   dirs: Orientation[],
   avoid: readonly AvoidView[],
-): PlannedView | null {
-  const scores = traceRays(map, p, settings, zones, overlay);
+  target?: PlanTarget,
+): Scored["best"] {
+  const scores = traceRays(map, p, settings, zones, overlay, undefined, target);
   const nearbyFailures = avoid.filter((a) => length(sub(a.position, p)) < AVOID_RADIUS).map((a) => unityForward(a.pitch, a.yaw));
-  let best: PlannedView | null = null;
+  let best: Scored["best"] = null;
   for (const o of dirs) {
     if (nearbyFailures.some((f) => f.x * o.forward.x + f.y * o.forward.y + f.z * o.forward.z > AVOID_COS)) continue;
     let gain = 0;
@@ -244,7 +265,7 @@ function bestView(
       unknown += scores.unknown[i]!;
       newAngles += scores.newAngles[i]!;
     }
-    if (!best || gain > best.gain) best = { position: p, pitch: o.pitch, yaw: o.yaw, gain, unknown, newAngles };
+    if (!best || gain > best.view.gain) best = { view: { position: p, pitch: o.pitch, yaw: o.yaw, gain, unknown, newAngles }, rays: o.rays };
   }
   return best;
 }
@@ -361,7 +382,8 @@ export function reachableSpace(
 
 /**
  * Candidate camera spots: reachable cells sampled uniformly at random, each
- * lifted to every viewHeight above its floor, kept below the ceiling.
+ * lifted to every viewHeight above its floor, kept below the ceiling. With
+ * `target`, only spots at a useful distance from it.
  */
 export function candidateSpots(
   map: SpaceMap,
@@ -369,6 +391,7 @@ export function candidateSpots(
   settings: ViewPlanSettings,
   zones: ZoneRules,
   random: () => number,
+  target?: PlanTarget,
 ): { spots: Vec3[]; sampled: number } {
   const s = map.cellSize;
   const heights = settings.viewHeights.length ? settings.viewHeights : [0];
@@ -376,10 +399,13 @@ export function candidateSpots(
   // How many base cells to sample so roughly `candidates` spots come out.
   const want = Math.max(1, Math.ceil(settings.candidates / Math.max(1, heights.length * 0.6)));
   const sample: Array<{ c: Vec3; floor: number }> = [];
+  let eligible = 0;
   for (let i = 0; i < reached.size; i++) {
-    const pick = sample.length < want ? sample.length : Math.floor(random() * (i + 1));
-    if (pick >= want) continue;
     const c = { x: (reached.ix[i]! + 0.5) * s, y: (reached.iy[i]! + 0.5) * s, z: (reached.iz[i]! + 0.5) * s };
+    if (target && Math.hypot(c.x - target.center.x, c.z - target.center.z) > settings.viewDistance) continue;
+    eligible++;
+    const pick = sample.length < want ? sample.length : Math.floor(random() * eligible);
+    if (pick >= want) continue;
     sample[pick] = { c, floor: reached.floor[i]! };
   }
   const spots: Vec3[] = [];
@@ -408,6 +434,10 @@ export function candidateSpots(
       if (ceiling !== null) y = Math.min(y, ceiling - settings.clearance);
       if (y <= floor + settings.clearance) continue;
       const p = { x: c.x, y, z: c.z };
+      if (target) {
+        const distance = length(sub(p, target.center));
+        if (distance < MIN_TARGET_DISTANCE || distance > settings.viewDistance) continue;
+      }
       const key = map.key(p);
       if (taken.has(key) || !reached.has(cellOf(p.x, s), cellOf(p.y, s), cellOf(p.z, s)) || !zones.allowed(p) || !hasClearance(map, p, settings.clearance)) continue;
       taken.add(key);
@@ -420,7 +450,8 @@ export function candidateSpots(
 /**
  * Plans up to shotsPerRound shots that together add the most: unknown space
  * plus nearby surfaces seen from new directions. Empty when nothing is worth
- * at least minShotGain.
+ * at least minShotGain. With `target`, the shots all point at that spot, and
+ * only surfaces around it seen from new directions count.
  */
 export function planViews(
   map: SpaceMap,
@@ -432,43 +463,44 @@ export function planViews(
   avoid: readonly AvoidView[] = [],
   seed = Date.now(),
   stats: PlanStats = { reachable: 0, sampled: 0, candidates: 0, bestGain: 0, ms: 0 },
+  target?: PlanTarget,
 ): PlannedView[] {
   const t0 = performance.now();
   const zones = new ZoneRules(zoneList);
-  const dirs = orientations(fov);
+  const dirs = target ? [] : orientations(fov);
   const overlay = new Overlay();
   const reached = reachableSpace(map, anchors, origin, settings, zones);
-  const { spots, sampled } = candidateSpots(map, reached, settings, zones, rng(seed));
+  const { spots, sampled } = candidateSpots(map, reached, settings, zones, rng(seed), target);
   stats.reachable = reached.size;
   stats.sampled = sampled;
   stats.candidates = spots.length;
 
   const score = (s: Scored) => {
-    s.view = bestView(map, s.position, settings, zones, overlay, dirs, avoid);
+    s.best = bestView(map, s.position, settings, zones, overlay, target ? [orientationTowards(s.position, target.center, fov)] : dirs, avoid, target);
     s.version = overlay.version;
   };
-  let queue: Scored[] = spots.map((position) => ({ position, view: null, version: -1 }));
+  let queue: Scored[] = spots.map((position) => ({ position, best: null, version: -1 }));
+  const gainOf = (s: Scored) => s.best?.view.gain ?? 0;
   for (const s of queue) score(s);
-  stats.bestGain = Math.max(0, ...queue.map((s) => s.view?.gain ?? 0));
-  const byGain = (a: Scored, b: Scored) => (b.view?.gain ?? 0) - (a.view?.gain ?? 0);
-  queue = queue.filter((s) => (s.view?.gain ?? 0) >= settings.minShotGain).sort(byGain);
+  stats.bestGain = Math.max(0, ...queue.map(gainOf));
+  const byGain = (a: Scored, b: Scored) => gainOf(b) - gainOf(a);
+  queue = queue.filter((s) => gainOf(s) >= settings.minShotGain).sort(byGain);
 
   const picks: PlannedView[] = [];
-  const target = Math.max(1, Math.floor(settings.shotsPerRound));
-  while (picks.length < target && queue.length) {
+  const wanted = Math.max(1, Math.floor(settings.shotsPerRound));
+  while (picks.length < wanted && queue.length) {
     const top = queue[0]!;
     if (top.version !== overlay.version) {
       // Stale: re-score against what's been picked; scores only go down.
       score(top);
       queue.shift();
-      if ((top.view?.gain ?? 0) >= settings.minShotGain) insertSorted(queue, top, byGain);
+      if (gainOf(top) >= settings.minShotGain) insertSorted(queue, top, byGain);
       continue;
     }
     queue.shift();
-    const view = top.view!;
+    const { view, rays } = top.best!;
     picks.push(view);
-    const o = dirs.find((d) => d.pitch === view.pitch && d.yaw === view.yaw)!;
-    traceRays(map, view.position, settings, zones, overlay, o.rays);
+    traceRays(map, view.position, settings, zones, overlay, rays, target);
     overlay.version++;
     // The spot may still be worth another direction.
     insertSorted(queue, top, byGain);

@@ -194,7 +194,8 @@ function updateLiveCamera(): void {
   const inView = !behind && x >= margin && x <= w - margin && y >= margin && y <= h - margin;
   cameraTag.classList.toggle("edge", !inView);
   // In view, the frustum says where it is; out of view, say how far as well.
-  cameraTagText.textContent = inView ? "Camera" : `Camera · ${distance < 10 ? distance.toFixed(1) : distance.toFixed(0)} m`;
+  const name = apiOnline === false ? "Camera (last seen)" : "Camera";
+  cameraTagText.textContent = inView ? name : `${name} · ${distance < 10 ? distance.toFixed(1) : distance.toFixed(0)} m`;
   if (inView) {
     y -= 14; // just above the marker
   } else {
@@ -274,20 +275,27 @@ function frameCloud(): void {
   placeGrid();
 }
 window.addEventListener("keydown", (e) => {
-  const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement;
+  const typing = (e.target instanceof HTMLInputElement && e.target.type !== "checkbox") || e.target instanceof HTMLSelectElement;
   // Ctrl+C, Ctrl+F and the like belong to the browser.
-  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.key === "f") frameCloud();
-  else if (e.key === "c") focusLiveCamera();
-  else if (e.key === "v") toggleCoverage();
-  else if (e.key === "b") togglePicking("spot");
-  else if (e.key === "i") toggleSeeInside();
-  else if (e.key === "?") toggleHelp();
-  else if (e.key === "w" && selectedZone !== null) setGizmoMode("translate");
-  else if (e.key === "e" && selectedZone !== null) setGizmoMode("rotate");
-  else if (e.key === "r" && selectedZone !== null) setGizmoMode("resize");
-  else if (e.key === "x" && selectedZone !== null) toggleGizmoSpace();
-  else if ((e.key === "Delete" || e.key === "Backspace") && selectedStation !== null) void deleteSelectedStation();
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (typing) {
+    // Out of the field first, so that the viewer's keys work again.
+    if (e.key === "Escape") (e.target as HTMLElement).blur();
+    return;
+  }
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key; // Caps Lock
+  if (key === "f") frameCloud();
+  else if (key === "c") focusLiveCamera();
+  else if (key === "v") toggleCoverage();
+  else if (key === "b") togglePicking("spot");
+  else if (key === "i") toggleSeeInside();
+  else if (key === "?") toggleHelp();
+  else if (key === "w" && selectedZone !== null) setGizmoMode("translate");
+  else if (key === "e" && selectedZone !== null) setGizmoMode("rotate");
+  else if (key === "r" && selectedZone !== null) setGizmoMode("resize");
+  else if (key === "x" && selectedZone !== null) toggleGizmoSpace();
+  else if ((key === "Delete" || key === "Backspace") && selectedStation !== null) void deleteSelectedStation();
+  else if ((key === "Delete" || key === "Backspace") && selectedZone !== null && !faceDrag && !gizmo.dragging) deleteZone(selectedZone);
   else if (e.key === "Escape") {
     // One step back at a time: a face drag, then floor picking, then the selection.
     if (faceDrag) endFaceDrag(true);
@@ -535,6 +543,9 @@ const unitRing = new THREE.BufferGeometry().setFromPoints(
 );
 const shotDotMaterial = new THREE.PointsMaterial({ size: 5, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.85 });
 let shotDots: THREE.Points | null = null;
+/** Shots ticked in the list, in the red they are outlined with there. */
+const selectedDot = new THREE.Color(0xff6b6b);
+let drawnSelection = "";
 
 /**
  * Height level of each of a station's shots, relative to the station. Shots are
@@ -600,7 +611,8 @@ function drawStations(stations: Station[]): void {
     for (const shot of shots) {
       const p = toThree(shot.photoPos);
       dotPositions.push(p.x, p.y, p.z);
-      dotColours.push(colour.r, colour.g, colour.b);
+      const dot = selectedShots.has(shot.id) ? selectedDot : colour;
+      dotColours.push(dot.r, dot.g, dot.b);
     }
   }
   if (dotPositions.length) {
@@ -654,7 +666,8 @@ function renderStationBar(): void {
   const perLevel = levels.map((l) => `${fmt(l)} m (${shots.filter((s) => byShot.get(s.id) === l).length})`);
   $("station-label").textContent =
     `Station ${station.id} · ${station.kind} · ${station.captures} shot${station.captures === 1 ? "" : "s"} · ` +
-    `${levels.length} height${levels.length === 1 ? "" : "s"}${levels.length ? `: ${perLevel.join(", ")}` : ""} · ` +
+    // Planned shots each have their own height.
+    (station.views || !levels.length ? "" : `${levels.length} height${levels.length === 1 ? "" : "s"}: ${perLevel.join(", ")} · `) +
     `(${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.z.toFixed(2)})`;
   $<HTMLButtonElement>("station-delete").disabled = job !== null;
 }
@@ -941,6 +954,8 @@ let faceDrag: {
 renderer.domElement.addEventListener(
   "pointerdown",
   (e) => {
+    // A press on the view leaves the field being edited, so the viewer's keys work.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     if (e.button !== 0 || picking) return;
     const handle = handleUnder(e);
     const zone = current?.zones.find((z) => z.id === selectedZone);
@@ -1227,18 +1242,26 @@ function log(message: string, level = "info"): void {
   if (level !== "info") toast(message, level);
 }
 
-function toast(message: string, level = "info"): void {
+function toast(message: string, level = "info", action?: { label: string; run: () => void }): void {
   const list = $("toasts");
-  for (const old of [...list.children]) if (old.textContent === message) old.remove();
+  if (!action) for (const old of [...list.children]) if (old.textContent === message) old.remove();
   const item = document.createElement("button");
   item.type = "button";
   item.className = `toast ${level}`;
   item.textContent = message;
-  item.title = "Dismiss";
-  item.addEventListener("click", () => item.remove());
+  item.title = action?.label ?? "Dismiss";
+  if (action) {
+    const label = document.createElement("strong");
+    label.textContent = action.label;
+    item.append(label);
+  }
+  item.addEventListener("click", () => {
+    item.remove();
+    action?.run();
+  });
   list.append(item);
   while (list.children.length > 4) list.firstElementChild!.remove();
-  setTimeout(() => item.remove(), level === "error" ? 12_000 : 6_000);
+  setTimeout(() => item.remove(), level === "error" || action ? 12_000 : 6_000);
 }
 
 function addLog(message: string, level: string): void {
@@ -1318,6 +1341,9 @@ function renderShots(): void {
   const existing = new Set(shots.map((s) => s.id));
   for (const id of [...selectedShots]) if (!existing.has(id)) selectedShots.delete(id);
   $("shots-count").textContent = shots.length ? `(${shots.length})` : "";
+  const selection = [...selectedShots].sort((a, b) => a - b).join();
+  if (selection !== drawnSelection) drawStations(current?.stations ?? []);
+  drawnSelection = selection;
   updateButtons();
   // Built when the list is opened, and only then kept up to date.
   if (!current || !$<HTMLDetailsElement>("shots-details").open) return container.replaceChildren();
@@ -1326,6 +1352,9 @@ function renderShots(): void {
     tilesOf = current.slug;
   }
   for (const id of [...tiles.keys()]) if (!existing.has(id)) tiles.delete(id);
+  // Moving the tiles below scrolls the list back to the top and drops the keyboard focus.
+  const { scrollTop } = container;
+  const focused = container.contains(document.activeElement) ? document.activeElement!.id : "";
   const content: HTMLElement[] = [];
 
   const byStation = new Map<number, Shot[]>();
@@ -1337,6 +1366,7 @@ function renderShots(): void {
     head.className = "station-head";
     const all = document.createElement("input");
     all.type = "checkbox";
+    all.id = `station-${station.id}-all`;
     const picked = stationShots.filter((s) => selectedShots.has(s.id)).length;
     all.checked = picked === stationShots.length;
     all.indeterminate = picked > 0 && picked < stationShots.length;
@@ -1355,6 +1385,8 @@ function renderShots(): void {
     content.push(head, grid);
   }
   container.replaceChildren(...content);
+  container.scrollTop = scrollTop;
+  if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
 }
 
 /** Tiles by shot id, reused so the thumbnails don't flicker while a job adds shots. */
@@ -1372,7 +1404,8 @@ function shotTile(shot: Shot): HTMLElement {
     img.src = `/api/projects/${tilesOf}/captures/${shot.id}/thumb.jpg`;
     const box = document.createElement("input");
     box.type = "checkbox";
-    box.tabIndex = -1;
+    box.id = `shot-${shot.id}`;
+    box.setAttribute("aria-label", `Select shot ${shot.id}`);
     const label = document.createElement("span");
     label.className = "label";
     label.textContent = `#${shot.id} ${shot.pitch.toFixed(0)}/${shot.yaw.toFixed(0)}`;
@@ -1464,17 +1497,34 @@ function renderJob(): void {
   renderStationBar();
 }
 
+/** Shots the open project had when the job started; null for another project's job, or one already running when the page opened. */
+let shotsBefore: number | null = null;
+
+async function announceEnd(kind: string, slug: string, wasStopped: boolean, failed: boolean): Promise<void> {
+  const before = shotsBefore;
+  const list = await refreshProjects().catch(() => []);
+  if (!ANNOUNCED.has(kind)) return;
+  const after = list.find((p) => p.slug === slug)?.captures;
+  const taken = before === null || after === undefined || kind === "skybox" || kind === "rebuild" ? null : after - before;
+  const count = taken === null ? "" : `${taken || "no"} new shot${taken === 1 ? "" : "s"}`;
+  // The error has its own pop-up; say what was kept.
+  if (failed) return void (taken && toast(`${JOB_NAMES[kind]} failed, but its ${count} ${taken === 1 ? "is" : "are"} saved`, "warn"));
+  toast(`${JOB_NAMES[kind]} ${wasStopped ? "stopped" : "finished"}${count && ` · ${count}`}`);
+}
+
 function setJob(next: Job): void {
   const ended = job && !next ? job : null;
-  if (!job && next) jobFailed = stopped = false;
+  if (!job && next) {
+    jobFailed = stopped = false;
+    shotsBefore = next.slug === current?.slug ? current.captures.length : null;
+  }
   if (stopping) stopped = true;
   // Masks are written after a capture is stopped, and take their own Stop.
   if (!next || next.message.startsWith("Masking")) stopping = false;
   job = next;
   renderJob();
   if (!ended) return;
-  if (!jobFailed && ANNOUNCED.has(ended.kind)) toast(`${JOB_NAMES[ended.kind]} ${stopped ? "stopped" : "finished"}`);
-  void refreshProjects();
+  void announceEnd(ended.kind, ended.slug, stopped, jobFailed);
   // The boxes' controls depend on the shots; leave them alone while one is being edited.
   if (!$("zones").contains(document.activeElement)) renderZones();
 }
@@ -1595,6 +1645,7 @@ const GROUP_TITLES: Record<string, string> = { panorama: "360 capture", cloud: "
 
 function renderSettings(): void {
   const form = $("settings-form");
+  form.after($("settings-status")); // out of the fields, which are made anew
   form.replaceChildren();
   if (!current) return;
   const open = new Set(JSON.parse(localStorage.getItem("world-scan:settings-open") ?? "[]") as string[]);
@@ -1641,6 +1692,7 @@ function renderSettings(): void {
       input.step = String(f.step ?? "any");
       input.value = String(value);
     }
+    if (f.kind === "select") label.className = input.className = "wide"; // the options don't fit the narrow column
     label.htmlFor = input.id = `set-${f.group}-${f.key}`;
     input.addEventListener("change", () => void saveSetting(input));
     body.append(label, input);
@@ -1655,7 +1707,8 @@ function inputPatch(input: SettingInput): Record<string, unknown> | null {
   if (kind === "select") value = input.value;
   else if (kind === "bool") value = (input as HTMLInputElement).checked;
   else if (kind === "list") {
-    value = input.value.split(",").map((s) => s.trim()).filter(Boolean).map(Number).filter(Number.isFinite);
+    value = input.value.split(",").map((s) => s.trim()).filter(Boolean).map(Number);
+    if ((value as number[]).some((v) => !Number.isFinite(v))) return null;
   } else {
     if (input.value.trim() === "" || !Number.isFinite(Number(input.value))) return null;
     value = Number(input.value);
@@ -1663,16 +1716,21 @@ function inputPatch(input: SettingInput): Record<string, unknown> | null {
   return group === "_" ? { [key]: value } : { [group]: { [key]: value } };
 }
 
+/** Says how saving went: under the field, which can be far from the end of the form, or at the end. */
+function settingsStatus(text: string, level: "ok" | "error", field: HTMLElement | null = null): void {
+  const status = $("settings-status");
+  status.textContent = text;
+  status.className = `muted ${level}`;
+  if (field) field.after(status);
+  else $("settings-form").after(status);
+}
+
 // Each field is saved as soon as it changes (on blur / Enter for text, at once for checkboxes and spinners).
 async function saveSetting(input: SettingInput): Promise<void> {
   if (!current) return;
   const patch = inputPatch(input);
-  const status = $("settings-status");
-  if (!patch) {
-    status.textContent = "Not a number";
-    status.className = "muted error";
-    return;
-  }
+  const say = (text: string, level: "ok" | "error") => settingsStatus(text, level, input);
+  if (!patch) return say(input.dataset.kind === "list" ? "Not saved: use numbers with commas between them" : "Not saved: not a number", "error");
   try {
     const result = await api<{ changed: string[]; needsRebuild: boolean; settings: Settings }>(`/api/projects/${current.slug}/settings`, {
       method: "PATCH",
@@ -1680,15 +1738,14 @@ async function saveSetting(input: SettingInput): Promise<void> {
       body: JSON.stringify(patch),
     });
     current.settings = result.settings;
-    status.textContent = result.needsRebuild ? "Saved · rebuild to apply" : "Saved";
-    status.className = "muted ok";
+    say(result.needsRebuild && current.captures.length ? "Saved · press Rebuild cloud to apply it to existing shots" : "Saved", "ok");
   } catch (error) {
-    status.textContent = (error as Error).message;
-    status.className = "muted error";
+    say((error as Error).message, "error");
   }
   // Show the stored (clamped / normalised) value.
   if (input.dataset.key === "strategy") {
     renderSettings(); // the other strategy has other fields
+    settingsStatus("Saved", "ok", document.getElementById(input.id));
     document.getElementById(input.id)?.focus();
   } else renderSettingValue(input);
   if (input.dataset.group === "explore") exploreSettingsChanged();
@@ -1728,7 +1785,7 @@ function renderZones(): void {
   $("zones-count").textContent = zones.length ? `(${zones.length})` : "";
   drawZones(zones);
   if (!current) return;
-  zones.forEach((zone, index) => {
+  zones.forEach((zone) => {
     const card = document.createElement("div");
     card.className = `zone ${zone.mode}${zone.id === selectedZone ? " selected" : ""}`;
     card.dataset.zone = String(zone.id);
@@ -1764,11 +1821,8 @@ function renderZones(): void {
     remove.type = "button";
     remove.className = "danger";
     remove.textContent = "✕";
-    remove.title = "Delete this box";
-    remove.addEventListener("click", () => {
-      current!.zones.splice(index, 1);
-      void saveZones();
-    });
+    remove.title = "Delete this box (Del)";
+    remove.addEventListener("click", () => deleteZone(zone.id));
     head.append(mode, here, remove);
     const grid = document.createElement("div");
     grid.className = "zone-grid";
@@ -1862,6 +1916,36 @@ function subjectRow(zone: Zone): HTMLElement {
   return row;
 }
 
+/** No question asked: the pop-up can put it back. */
+function deleteZone(id: number): void {
+  const zone = current?.zones.find((z) => z.id === id);
+  if (!current || !zone) return;
+  const slug = current.slug;
+  current.zones = current.zones.filter((z) => z !== zone);
+  void saveZones();
+  toast(`Deleted the "${zone.mode === "include" ? "Only explore here" : "Keep out"}" box`, "info", {
+    label: "Undo",
+    run: () => {
+      if (current?.slug !== slug) return log("Open the box's project first to put it back", "warn");
+      const taken = current.zones.some((z) => z.id === zone.id);
+      current.zones.push(taken ? { ...zone, id: Math.max(...current.zones.map((z) => z.id)) + 1 } : zone);
+      void saveZones();
+    },
+  });
+}
+
+let coverageTimer: ReturnType<typeof setTimeout> | null = null;
+/** The boxes decide which surfaces count: drop the old numbers, and get new ones once the editing pauses. */
+function zonesChangedCoverage(): void {
+  if (coverageOn) return reloadPreview();
+  coverage = null;
+  if (preview) preview.directions = null;
+  renderStats();
+  renderSpot();
+  if (coverageTimer) clearTimeout(coverageTimer);
+  coverageTimer = setTimeout(() => !job && cloud && !preview?.directions && reloadPreview(), 1000);
+}
+
 async function saveZones(): Promise<void> {
   if (!current) return;
   try {
@@ -1870,8 +1954,9 @@ async function saveZones(): Promise<void> {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(current.zones),
     });
+    if (faceDrag || gizmo.dragging) return; // letting go saves again
     current.zones = result.zones;
-    if (coverageOn) reloadPreview();
+    zonesChangedCoverage();
   } catch (error) {
     log((error as Error).message, "error");
     current = await api<Summary>(`/api/projects/${current.slug}`);
@@ -1898,11 +1983,12 @@ $("gizmo-done").addEventListener("click", () => selectZone(null));
 $("station-delete").addEventListener("click", () => void deleteSelectedStation());
 $("station-done").addEventListener("click", () => selectStation(null));
 
-async function refreshProjects(selectSlug?: string): Promise<void> {
+async function refreshProjects(selectSlug?: string): Promise<Array<{ slug: string; name: string; captures: number }>> {
   const list = await api<Array<{ slug: string; name: string; captures: number }>>("/api/projects");
   const wanted = selectSlug ?? select.value;
   select.replaceChildren(new Option("No project", ""), ...list.map((p) => new Option(`${p.name} (${p.captures} photos)`, p.slug)));
   if (list.some((p) => p.slug === wanted)) select.value = wanted;
+  return list;
 }
 
 async function openProject(slug: string, reframe = true): Promise<void> {
@@ -2002,6 +2088,8 @@ function showApiStatus(text: string, ok: boolean, title = ""): void {
   pill.title = title;
   if (apiOnline === ok) return;
   apiOnline = ok;
+  cameraTag.classList.toggle("offline", !ok);
+  for (const o of [...liveMarker.children, liveDrop, liveFoot] as Array<THREE.Mesh | THREE.Line>) (o.material as THREE.MeshBasicMaterial).color.setHex(ok ? LIVE_COLOUR : 0x8b939e);
   updateButtons();
 }
 
@@ -2092,9 +2180,7 @@ $("btn-reset-settings").addEventListener("click", async () => {
     current.settings = result.settings;
     renderSettings();
     exploreSettingsChanged();
-    const status = $("settings-status");
-    status.textContent = result.needsRebuild ? "Defaults restored · rebuild to apply" : "Defaults restored";
-    status.className = "muted ok";
+    settingsStatus(result.needsRebuild && current.captures.length ? "Defaults restored · press Rebuild cloud to apply them to existing shots" : "Defaults restored", "ok");
   } catch (error) {
     log((error as Error).message, "error");
   }
@@ -2109,6 +2195,6 @@ void refreshProjects().then(() => {
   const saved = localStorage.getItem("world-scan:project");
   if (saved && [...select.options].some((o) => o.value === saved)) {
     select.value = saved;
-    void openProject(saved);
+    void openProject(saved).catch((e) => log(String(e), "error"));
   }
 });

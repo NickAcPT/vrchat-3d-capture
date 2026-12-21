@@ -186,7 +186,9 @@ it. Where boxes overlap, a click picks the smallest; click again to cycle.
   **R** hides both, leaving only the handles.
 - **X** switches the arrows and rings between the box's own axes (Local, the
   default) and the world's.
-- **Esc** deselects, or cancels a handle drag.
+- **Del** or ✕ deletes the box. *Undo* in the pop-up puts it back.
+- **Esc** deselects, or cancels a handle drag. In a field it leaves the field
+  first.
 
 Zones are saved per project when you let go, and re-read before every station,
 so you can change them during a run.
@@ -281,6 +283,7 @@ station values stay in Unity coordinates.
   so from above you look into a room instead of onto its ceiling. Clicks go
   through what it hides. In the coverage view too, so look from the other side
   to see how a ceiling is covered.
+- Shots ticked in the *Shots* list show as red dots.
 - **?** lists all the controls.
 
 When the origin or floor moves, the view moves with the grid, so a grid you
@@ -295,7 +298,7 @@ the running job ends. *Clear floor* goes back to the mode's own Y 0.
 
 ## Settings
 
-Settings save as soon as a field changes. Most apply to a running job from its
+Settings save as soon as a field changes, and the result shows under it. Most apply to a running job from its
 next shot or station. Point-cloud and space-grid settings wait for the job to
 end. New defaults only apply to new projects; *Reset to defaults* updates an
 existing one.

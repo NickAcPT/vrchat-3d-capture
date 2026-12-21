@@ -71,10 +71,13 @@ button.danger:not(:disabled) { border-color: var(--danger); color: var(--danger)
 .settings-group { display: grid; grid-template-columns: 1fr 110px; gap: 6px 10px; align-items: center; margin-top: 8px; }
 .settings-group input:not([type="checkbox"]), .settings-group select { width: 100%; min-width: 0; }
 .settings label { color: var(--text); }
+.settings-group .wide, .settings-group #settings-status { grid-column: 1 / -1; }
+.settings-group #settings-status { margin: 0; }
 .settings input[type="checkbox"] { justify-self: start; }
 
 summary { cursor: pointer; font-weight: 600; }
-#shots { margin-top: 10px; }
+/* Its own scrollbar, so hundreds of shots don't push the buttons, Settings and the log away. */
+#shots { margin-top: 10px; max-height: max(240px, 55vh); overflow-y: auto; }
 .station-head { display: flex; align-items: center; gap: 8px; margin: 12px 0 6px; font-size: 12px; color: var(--muted); }
 .station-head input { margin: 0; }
 .station-head .swatch { width: 8px; height: 8px; border-radius: 50%; }
@@ -96,6 +99,7 @@ summary { cursor: pointer; font-weight: 600; }
   background: rgba(0, 0, 0, 0.6);
 }
 .shot input { position: absolute; top: 3px; left: 3px; margin: 0; pointer-events: none; }
+.shot:focus-within { border-color: var(--accent); }
 .shot.selected { border-color: var(--danger); }
 .shot.selected img { opacity: 0.6; }
 
@@ -107,13 +111,14 @@ summary { cursor: pointer; font-weight: 600; }
 
 #viewer { position: relative; overflow: hidden; }
 #viewer canvas { display: block; }
-#viewer-help { position: absolute; right: 12px; bottom: 48px; z-index: 2; margin: 0; padding: 12px 14px; display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; max-width: min(380px, calc(100% - 24px)); font-size: 12px; background: rgba(24, 27, 32, 0.96); border: 1px solid var(--line); border-radius: 8px; }
+#viewer-help { position: absolute; right: 12px; bottom: 52px; z-index: 2; max-height: calc(100% - 64px); overflow-y: auto; margin: 0; padding: 12px 14px; display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; max-width: min(380px, calc(100% - 24px)); font-size: 12px; background: rgba(24, 27, 32, 0.96); border: 1px solid var(--line); border-radius: 8px; }
 #viewer-help.hidden { display: none; }
 #viewer-help dt { color: var(--muted); white-space: nowrap; }
 #viewer-help dd { margin: 0; }
 #viewer-help kbd { font: 11px ui-monospace, Consolas, monospace; }
 #camera-tag { position: absolute; left: 0; top: 0; transform: translate(-50%, -100%); display: flex; align-items: center; gap: 5px; padding: 1px 6px; font-size: 11px; color: #6fdc8c; background: rgba(17, 19, 22, 0.75); border: 1px solid rgba(111, 220, 140, 0.45); border-radius: 4px; cursor: pointer; white-space: nowrap; z-index: 1; }
 #camera-tag:hover { border-color: #6fdc8c; }
+#camera-tag.offline { color: var(--muted); border-color: var(--line); }
 #camera-tag.edge { transform: translate(-50%, -50%); }
 #camera-tag.hidden { display: none; }
 #camera-tag .arrow { display: none; font-size: 10px; line-height: 1; }
@@ -140,18 +145,24 @@ summary { cursor: pointer; font-weight: 600; }
 .zone-subject button { padding: 3px 8px; }
 .zone { cursor: pointer; }
 .zone.selected { box-shadow: 0 0 0 1px #fff inset; }
-.gizmo-bar { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px; padding: 6px; max-width: calc(100% - 24px); background: rgba(24, 27, 32, 0.9); border: 1px solid var(--line); border-radius: 8px; }
+.gizmo-bar { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px; padding: 6px; width: max-content; max-width: calc(100% - 24px); background: rgba(24, 27, 32, 0.9); border: 1px solid var(--line); border-radius: 8px; }
 .gizmo-bar.hidden { display: none; }
 .gizmo-dims { padding: 0 6px; font: 12px ui-monospace, Consolas, monospace; white-space: nowrap; }
-.gizmo-hint { font-size: 11px; white-space: nowrap; }
-.view-tools { position: absolute; right: 12px; bottom: 8px; display: flex; align-items: center; gap: 6px; }
+/* A line of its own that doesn't widen the bar. */
+.gizmo-hint { width: 0; min-width: 100%; text-align: center; font-size: 11px; }
+.gizmo-bar .muted { margin: 0; }
+/* Clicks between the buttons go to the viewer. The left tools wrap above the right ones when there is no room for both. */
+#view-bar { position: absolute; left: 12px; right: 12px; bottom: 8px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 12px; pointer-events: none; }
+.view-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; margin-left: auto; }
+.view-tools > * { pointer-events: auto; }
+.view-tools button { white-space: nowrap; }
 .view-tools button.active { border-color: #f2c14e; color: #f2c14e; }
 #floor-label { font-size: 12px; }
 .gizmo-bar button.active { border-color: var(--accent); color: var(--accent); }
 .gizmo-bar kbd { font: 10px ui-monospace, Consolas, monospace; color: var(--muted); margin-left: 4px; }
 #station-label { align-self: center; padding: 0 6px; font-size: 13px; white-space: nowrap; }
 
-.view-tools.left { right: auto; left: 12px; flex-wrap: wrap; max-width: 280px; }
+.view-tools.left { justify-content: flex-start; margin-left: 0; max-width: 280px; }
 #coverage-legend { width: 100%; padding: 10px 12px; font-size: 12px; background: rgba(24, 27, 32, 0.92); border: 1px solid var(--line); border-radius: 8px; }
 #coverage-legend.hidden { display: none; }
 #coverage-legend .ramp { height: 8px; border-radius: 4px; }
@@ -164,5 +175,6 @@ summary { cursor: pointer; font-weight: 600; }
 #empty-state strong { font-size: 18px; color: var(--text); }
 #toasts { position: absolute; bottom: 56px; right: 12px; z-index: 3; display: flex; flex-direction: column; gap: 8px; width: min(360px, calc(100% - 24px)); pointer-events: none; }
 .toast { display: block; width: 100%; padding: 10px 12px; text-align: left; font-size: 13px; overflow-wrap: anywhere; background: rgba(24, 27, 32, 0.97); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; pointer-events: auto; }
+.toast strong { margin-left: 10px; color: var(--accent); }
 .toast.warn { border-left-color: var(--warn); }
 .toast.error { border-left-color: var(--danger); }

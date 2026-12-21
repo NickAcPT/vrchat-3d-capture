@@ -277,14 +277,18 @@ station values stay in Unity coordinates.
 - Click a station to delete it (**Del**).
 - **V** shows the coverage, and **B** picks a spot to shoot better. In the
   coverage view a click picks a spot, so select boxes from their cards.
+- **I** or *See inside* (on by default) hides surfaces that face away from you,
+  so from above you look into a room instead of onto its ceiling. Clicks go
+  through what it hides. In the coverage view too, so look from the other side
+  to see how a ceiling is covered.
 - **?** lists all the controls.
 
 When the origin or floor moves, the view moves with the grid, so a grid you
 were looking at stays in view.
 
-**Set floor** (bottom right), then click a point on the floor: its height
-becomes Y 0 of the COLMAP output in every *COLMAP origin* mode. The mode still
-sets X and Z. The height is the median of the up-facing points within 30 cm
+**Set floor** (bottom right), then click a point on the floor (walls and
+ceilings are ignored): its height becomes Y 0 of the COLMAP output in every
+*COLMAP origin* mode. The mode still sets X and Z. The height is the median of the up-facing points within 30 cm
 sideways and 15 cm up or down of the picked one, or the point's own height when
 there are fewer than 5. The COLMAP files are rewritten straight away, or when
 the running job ends. *Clear floor* goes back to the mode's own Y 0.

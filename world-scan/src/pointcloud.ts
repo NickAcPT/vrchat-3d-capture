@@ -435,17 +435,18 @@ export async function writePly(path: string, cloud: VoxelCloud, toColmap: ToColm
   await Bun.write(path, new Blob([header, body]));
 }
 
-/** Compact preview for the viewer: float32 xyz (Unity world) then uint8 rgb, at most `maxPoints`. */
+/** Compact preview for the viewer: float32 xyz (Unity world) uint8 rgb, `pointByte` if given and int8 normal, at most `maxPoints`. */
 export function previewBuffer(cloud: VoxelCloud, maxPoints: number, pointByte?: (p: Vec3) => number): Uint8Array<ArrayBuffer> {
   const step = Math.max(1, Math.ceil(cloud.size / maxPoints));
   const n = Math.ceil(cloud.size / step);
-  const out = new Uint8Array(4 + n * (pointByte ? 16 : 15));
+  const out = new Uint8Array(4 + n * (pointByte ? 19 : 18));
   const view = new DataView(out.buffer);
   view.setUint32(0, n, true);
   const colours = 4 + n * 12;
   const extra = colours + n * 3;
+  const normals = extra + (pointByte ? n : 0);
   let i = 0;
-  cloud.forEach((p, rgb) => {
+  cloud.forEach((p, rgb, normal) => {
     if (i >= n) return;
     view.setFloat32(4 + i * 12, p.x, true);
     view.setFloat32(8 + i * 12, p.y, true);
@@ -454,6 +455,9 @@ export function previewBuffer(cloud: VoxelCloud, maxPoints: number, pointByte?: 
     out[colours + i * 3 + 1] = rgb[1];
     out[colours + i * 3 + 2] = rgb[2];
     if (pointByte) out[extra + i] = pointByte(p);
+    view.setInt8(normals + i * 3, Math.round(normal.x * 127));
+    view.setInt8(normals + i * 3 + 1, Math.round(normal.y * 127));
+    view.setInt8(normals + i * 3 + 2, Math.round(normal.z * 127));
     i++;
   }, step);
   return out;

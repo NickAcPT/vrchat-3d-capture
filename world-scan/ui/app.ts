@@ -84,6 +84,20 @@ function applyOrigin(summary: Summary | null): void {
 }
 
 const cloudMaterial = new THREE.PointsMaterial({ size: 0.02, vertexColors: true, sizeAttenuation: true });
+/** "See inside": leave out surfaces that face away from the view, so a ceiling or near wall doesn't cover the room. */
+const seeInside = { value: localStorage.getItem("world-scan:see-inside") !== "off" };
+/** How far past edge-on (cosine) a surface has to face away before it is left out. Also used by pickCloudPoint. */
+const AWAY_COS = 0.05;
+cloudMaterial.onBeforeCompile = (shader) => {
+  shader.uniforms.seeInside = seeInside;
+  shader.vertexShader = `uniform bool seeInside;\n${shader.vertexShader}`.replace(
+    "#include <project_vertex>",
+    `#include <project_vertex>
+    // Outside the clip volume, so it isn't drawn. A point without a normal always is.
+    if (seeInside && dot(normalMatrix * normal, normalize(mvPosition.xyz)) > ${AWAY_COS}) gl_Position = vec4(0.0, 0.0, 2.0, 1.0);`,
+  );
+};
+/** The project's points, or null while it has none. */
 let cloud: THREE.Points | null = null;
 const stationGroup = new THREE.Group();
 world.add(stationGroup);
@@ -221,8 +235,12 @@ resize();
 let glide: { start: number; duration: number; shift: THREE.Vector3; done: number } | null = null;
 function glideBy(shift: THREE.Vector3, duration = 200): void {
   glide = { start: performance.now(), duration, shift, done: 0 };
+  if (framedFirstScan) followFirstScan = false;
 }
-controls.addEventListener("start", () => (glide = null));
+controls.addEventListener("start", () => {
+  glide = null;
+  if (framedFirstScan) followFirstScan = false;
+});
 function stepGlide(now: number): void {
   if (!glide) return;
   const t = Math.min(1, (now - glide.start) / glide.duration);
@@ -263,6 +281,7 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "c") focusLiveCamera();
   else if (e.key === "v") toggleCoverage();
   else if (e.key === "b") togglePicking("spot");
+  else if (e.key === "i") toggleSeeInside();
   else if (e.key === "?") toggleHelp();
   else if (e.key === "w" && selectedZone !== null) setGizmoMode("translate");
   else if (e.key === "e" && selectedZone !== null) setGizmoMode("rotate");
@@ -288,6 +307,17 @@ type CoverageSummary = { surfaces: number; byDirections: number[] };
 let coverage: CoverageSummary | null = null;
 let previewRequest = 0;
 
+/** The project opened empty and the view hasn't been touched since: frame its first scan. */
+let followFirstScan = false;
+let framedFirstScan = false;
+
+function removeCloud(): void {
+  if (!cloud) return;
+  cloud.geometry.dispose();
+  world.remove(cloud);
+  cloud = null;
+}
+
 async function loadPreview(slug: string, reframe: boolean): Promise<void> {
   const request = ++previewRequest;
   // Working the coverage out takes the server a moment on a big scan, so not between a job's photos unless it's shown.
@@ -306,17 +336,32 @@ async function loadPreview(slug: string, reframe: boolean): Promise<void> {
   };
   const summary = response.headers.get("x-coverage");
   coverage = summary ? (JSON.parse(summary) as CoverageSummary) : null;
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute("color", new THREE.Uint16BufferAttribute(new Uint16Array(n * 3), 3, true));
-  if (cloud) {
-    cloud.geometry.dispose();
-    world.remove(cloud);
+  const normals = new Int8Array(buffer, colours + n * (withCoverage ? 4 : 3), n * 3).slice();
+  for (let i = 2; i < normals.length; i += 3) normals[i] = -normals[i]!;
+  removeCloud();
+  if (n) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute("normal", new THREE.BufferAttribute(normals, 3, true));
+    geometry.setAttribute("color", new THREE.Uint16BufferAttribute(new Uint16Array(n * 3), 3, true));
+    cloud = new THREE.Points(geometry, cloudMaterial);
+    world.add(cloud);
+  } else {
+    preview = null;
+    followFirstScan = true;
+    framedFirstScan = false;
+    if (picking) setPicking(null);
   }
-  cloud = new THREE.Points(geometry, cloudMaterial);
-  world.add(cloud);
   colourCloud();
-  if (reframe) frameCloud();
+  if (reframe) {
+    frameCloud();
+    followFirstScan = !n;
+  } else if (n && followFirstScan) {
+    // The first photos show where the scan is; the finished job, how big it is.
+    if (!framedFirstScan || !job) frameCloud();
+    framedFirstScan = true;
+    if (!job) followFirstScan = false;
+  }
   renderFloorBar();
   renderSpot();
   renderStats();
@@ -458,6 +503,18 @@ async function shootSpot(): Promise<void> {
   } catch (error) {
     log((error as Error).message, "error");
   }
+}
+
+function toggleSeeInside(): void {
+  seeInside.value = !seeInside.value;
+  localStorage.setItem("world-scan:see-inside", seeInside.value ? "on" : "off");
+  renderSeeInside();
+}
+
+function renderSeeInside(): void {
+  const button = $("see-inside");
+  button.classList.toggle("active", seeInside.value);
+  button.setAttribute("aria-pressed", String(seeInside.value));
 }
 
 function toggleHelp(): void {
@@ -1006,7 +1063,7 @@ function renderFloorBar(): void {
       const at = pending;
       pending = null;
       if (!at || !picking) return;
-      const point = pickCloudPoint(at.clientX, at.clientY);
+      const point = pickCloudPoint(at.clientX, at.clientY, picking === "floor");
       floorMarker.visible = point !== null;
       if (point) floorMarker.position.copy(point);
     });
@@ -1016,8 +1073,8 @@ function renderFloorBar(): void {
 }
 
 async function pickFloor(e: { clientX: number; clientY: number }): Promise<void> {
-  const point = pickCloudPoint(e.clientX, e.clientY);
-  if (!point || !current) return log("No point there: click on the cloud's floor", "warn");
+  const point = pickCloudPoint(e.clientX, e.clientY, true);
+  if (!point || !current) return log("No floor there: click a surface that faces up", "warn");
   setPicking(null);
   await setFloor(fromThree(world.worldToLocal(point)));
 }
@@ -1043,6 +1100,8 @@ $("coverage-toggle").addEventListener("click", toggleCoverage);
 $("spot-shoot").addEventListener("click", () => void shootSpot());
 $("spot-done").addEventListener("click", () => selectSpot(null));
 $("help-toggle").addEventListener("click", toggleHelp);
+$("see-inside").addEventListener("click", toggleSeeInside);
+renderSeeInside();
 $("floor-clear").addEventListener("click", () => void setFloor(null));
 
 // Click (not drag) in the viewer: pick the floor, or the zone under the pointer, or clear the selection.
@@ -1094,9 +1153,10 @@ $("floor-clear").addEventListener("click", () => void setFloor(null));
  * widen it until something is there. Within the radius, keep only the front
  * surface (points within 5% + 5 cm of the nearest one's depth), so a far wall
  * showing through a gap never wins over the surface in front, then take the
- * one nearest the cursor.
+ * one nearest the cursor. Points that "See inside" leaves out are never picked;
+ * with `upFacing` (the floor), neither are walls and ceilings.
  */
-function pickCloudPoint(clientX: number, clientY: number): THREE.Vector3 | null {
+function pickCloudPoint(clientX: number, clientY: number, upFacing = false): THREE.Vector3 | null {
   if (!cloud) return null;
   const rect = renderer.domElement.getBoundingClientRect();
   const px = clientX - rect.left;
@@ -1105,6 +1165,8 @@ function pickCloudPoint(clientX: number, clientY: number): THREE.Vector3 | null 
   camera.updateMatrixWorld();
   const m = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(cloud.matrixWorld).elements;
   const pos = cloud.geometry.getAttribute("position").array as Float32Array;
+  const normals = cloud.geometry.getAttribute("normal").array as Int8Array;
+  const eye = cloud.worldToLocal(camera.position.clone());
   const n = pos.length / 3;
   // Screen offset (pixels) and depth of every point near the cursor, once.
   const maxRadius = 48;
@@ -1116,7 +1178,12 @@ function pickCloudPoint(clientX: number, clientY: number): THREE.Vector3 | null 
     const sx = ((m[0]! * x + m[4]! * y + m[8]! * z + m[12]!) / w * 0.5 + 0.5) * rect.width;
     const sy = (0.5 - (m[1]! * x + m[5]! * y + m[9]! * z + m[13]!) / w * 0.5) * rect.height;
     const d2 = (sx - px) ** 2 + (sy - py) ** 2;
-    if (d2 <= maxRadius * maxRadius) near.push(i, d2, w);
+    if (d2 > maxRadius * maxRadius) continue;
+    const nx = normals[i * 3]! / 127, ny = normals[i * 3 + 1]! / 127, nz = normals[i * 3 + 2]! / 127;
+    if (upFacing && ny < 0.7 && (nx || ny || nz)) continue;
+    const vx = x - eye.x, vy = y - eye.y, vz = z - eye.z;
+    if (seeInside.value && nx * vx + ny * vy + nz * vz > AWAY_COS * Math.hypot(vx, vy, vz)) continue;
+    near.push(i, d2, w);
   }
   for (let radius = 3; radius <= maxRadius; radius *= 2) {
     let front = Infinity;
@@ -1847,14 +1914,14 @@ async function openProject(slug: string, reframe = true): Promise<void> {
     selectSpot(null);
     coverage = null;
   }
+  if (slug !== current?.slug) framedFirstScan = false;
   if (slug !== current?.slug && picking) setPicking(null);
   if (!slug) {
     current = null;
     localStorage.removeItem("world-scan:project");
     applyOrigin(null);
     drawStations([]);
-    if (cloud) world.remove(cloud);
-    cloud = null;
+    removeCloud();
     preview = null;
     colourCloud();
   } else {

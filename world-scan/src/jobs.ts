@@ -97,7 +97,8 @@ export class Scanner {
     return true;
   }
 
-  start(kind: JobKind, project: Project, run: (signal: AbortSignal) => Promise<void>): void {
+  /** `masksAfter`: whether subject zones' masks/ need work once the job ends. */
+  start(kind: JobKind, project: Project, run: (signal: AbortSignal) => Promise<void>, masksAfter = MASKS_AFTER.has(kind)): void {
     if (this.job) throw new Error(`A ${this.job.kind} job is already running for ${this.job.slug}`);
     if (project.stale && kind !== "rebuild" && kind !== "delete" && kind !== "depths" && kind !== "skybox" && kind !== "masks") {
       throw new Error("This project's point cloud and space map are out of date; rebuild them first (Rebuild cloud)");
@@ -112,7 +113,7 @@ export class Scanner {
       // After a failed or stopped job too: the shots it did take need their masks.
       .then(() => {
         // A depths job rewrites masks/ without the people (with sky masks on), so all of them are redone.
-        if (!project.needsSubjectMasks || !(MASKS_AFTER.has(kind) || kind === "depths")) return;
+        if (!project.needsSubjectMasks || !masksAfter) return;
         // Its own signal: Stop ends the capture, and a second Stop the masks.
         this.abort = new AbortController();
         return this.writeMasks(project, kind === "depths", this.abort.signal);
@@ -792,17 +793,17 @@ export class Scanner {
     this.start("export", project, () => this.finish(project));
   }
 
-  /** Rewrites every shot's depths/ (and masks/) from depth_m/ with the current output settings. */
-  runRewriteDepths(project: Project): void {
+  /** Rewrites every shot's depths/ (and, unless `masks` is false, masks/) from depth_m/ with the current output settings. */
+  runRewriteDepths(project: Project, masks = true): void {
     this.start("depths", project, async () => {
       const t = performance.now();
-      const { depthFormat, skyMask } = project.state.settings.output;
-      await project.rewriteDepths(this.progress("Rewriting depths"));
+      const { depthFormat, depthCutoff, skyMask } = project.state.settings.output;
+      await project.rewriteDepths(this.progress("Rewriting depths"), masks);
       this.log(
         `Rewrote depths/ of ${project.state.captures.length} shots as ${depthFormat === "spirula" ? "Spirula linear" : "LichtFeld inverse"} depth` +
-          `${skyMask ? " plus masks/" : ""} in ${seconds(t)}`,
+          `${depthFormat === "spirula" && depthCutoff > 0 ? ` up to ${depthCutoff} m` : ""}${skyMask && masks ? " plus masks/" : ""} in ${seconds(t)}`,
       );
-    });
+    }, masks);
   }
 
   /** Redoes masks/ for the subject zones (people who were only there in the earlier shots). */

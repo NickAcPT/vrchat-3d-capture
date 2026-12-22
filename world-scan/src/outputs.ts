@@ -76,7 +76,7 @@ export const IMAGE_FORMATS: readonly ImageFormat[] = ["png", "jpg"];
  * depths/*.png (16-bit):
  *  - lichtfeld: inverse depth, v = (1/d) / png16_inverse_scale * 65535 (the frame's nearest surface = 65535)
  *  - spirula:   linear z-depth, v = d / png16_linear_scale * 65535 (scale = the frame's 99.9th-percentile depth; clamped)
- * Both: 0 = no surface or unreadable.
+ * Both: 0 = no surface or unreadable; Spirula also has 0 beyond `depthCutoff`.
  */
 export type DepthFormat = "lichtfeld" | "spirula";
 export const DEPTH_FORMATS: readonly DepthFormat[] = ["lichtfeld", "spirula"];
@@ -93,12 +93,18 @@ export const ORIGIN_MODES: readonly OriginMode[] = ["world", "centroid", "firstS
 export type OutputSettings = {
   imageFormat: ImageFormat;
   depthFormat: DepthFormat;
+  /**
+   * Spirula depths/ only: surfaces farther than this (metres) are written as 0, which its trainer
+   * ignores; 0 = no limit. Its depth loss is one correlation per photo over plain metres, so water
+   * or hills hundreds of metres away drown out the walls nearby. depth_m/ keeps everything.
+   */
+  depthCutoff: number;
   /** Write masks/<name>.png: black where there is no surface (sky, void), white elsewhere. */
   skyMask: boolean;
   origin: OriginMode;
 };
 
-export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = { imageFormat: "png", depthFormat: "lichtfeld", skyMask: false, origin: "firstShot" };
+export const DEFAULT_OUTPUT_SETTINGS: OutputSettings = { imageFormat: "png", depthFormat: "lichtfeld", depthCutoff: 30, skyMask: false, origin: "firstShot" };
 
 export type DepthScaleEntry = {
   depth_fraction: number;
@@ -106,11 +112,16 @@ export type DepthScaleEntry = {
   png16_inverse_scale?: number;
   /** Spirula depths/: metres = v / 65535 * png16_linear_scale. */
   png16_linear_scale?: number;
+  /** Spirula depths/: surfaces farther than this (metres) were written as 0. Not set without a cutoff. */
+  png16_max_depth?: number;
 };
+
+/** The settings that decide what depths/ and masks/ hold. */
+export type DepthOutputSettings = Pick<OutputSettings, "depthFormat" | "depthCutoff" | "skyMask">;
 
 export const DEPTH_SCALES_NOTE =
   "depths/<name>.png, 0 = no surface or unreadable. Frames with png16_inverse_scale (LichtFeld): metres = 1 / (v / 65535 * png16_inverse_scale). " +
-  "Frames with png16_linear_scale (Spirula; z-depth, so input_depth_is_ray_depth = false): metres = v / 65535 * png16_linear_scale. " +
+  "Frames with png16_linear_scale (Spirula; z-depth, so input_depth_is_ray_depth = false): metres = v / 65535 * png16_linear_scale; surfaces beyond png16_max_depth metres, if set, are 0 too. " +
   "depth_m/<name>.npy.zst is a zstd-compressed float32 .npy (older shots: plain <name>.npy) in metres, inf = no surface, NaN = unreadable pixel. " +
   "masks/<name>.png: 0 = no surface.";
 
@@ -154,6 +165,11 @@ export function inverseDepth16(depth: Float32Array, inverseScale: number): Buffe
     out.writeUInt16BE(Number.isFinite(m) ? Math.min(65535, Math.round((1 / m / inverseScale) * 65535)) : 0, i * 2);
   }
   return out;
+}
+
+/** The depth without surfaces farther than `cutoff` metres (0 = no limit): they become "no surface". */
+export function withinCutoff(depth: Float32Array, cutoff: number): Float32Array {
+  return cutoff > 0 ? depth.map((d) => (d > cutoff ? Infinity : d)) : depth;
 }
 
 /** The frame's 99.9th-percentile finite depth (1 when it has none). */
@@ -211,7 +227,7 @@ export function writeMask(root: string, name: string, width: number, height: num
 }
 
 /** depths/ PNG data and scales.json entry for one frame's depth. */
-function encodeDepth(depth: Float32Array, format: DepthFormat): { entry: DepthScaleEntry; depth16: Buffer } {
+export function encodeDepth(depth: Float32Array, { depthFormat, depthCutoff }: Pick<OutputSettings, "depthFormat" | "depthCutoff">): { entry: DepthScaleEntry; depth16: Buffer } {
   let peakInverse = 0;
   let depthPixels = 0;
   for (const d of depth) {
@@ -220,9 +236,12 @@ function encodeDepth(depth: Float32Array, format: DepthFormat): { entry: DepthSc
     peakInverse = Math.max(peakInverse, 1 / d);
   }
   const entry: DepthScaleEntry = { depth_fraction: depthPixels / depth.length };
-  if (format === "spirula") {
-    entry.png16_linear_scale = linearDepthScale(depth);
-    return { entry, depth16: linearDepth16(depth, entry.png16_linear_scale) };
+  if (depthFormat === "spirula") {
+    // The scale comes from what is left, so near surfaces get the full 16 bits.
+    const near = withinCutoff(depth, depthCutoff);
+    entry.png16_linear_scale = linearDepthScale(near);
+    if (depthCutoff > 0) entry.png16_max_depth = depthCutoff;
+    return { entry, depth16: linearDepth16(near, entry.png16_linear_scale) };
   }
   entry.png16_inverse_scale = peakInverse > 0 ? peakInverse : 1;
   return { entry, depth16: inverseDepth16(depth, entry.png16_inverse_scale) };
@@ -247,10 +266,10 @@ export async function writeFrameOutputs(
   imagePath: string,
   name: string,
   frame: FrameToWrite,
-  settings: Pick<OutputSettings, "depthFormat" | "skyMask">,
+  settings: DepthOutputSettings,
 ): Promise<DepthScaleEntry> {
   const { width, height, depth } = frame;
-  const { entry, depth16 } = encodeDepth(depth, settings.depthFormat);
+  const { entry, depth16 } = encodeDepth(depth, settings);
   writeDepthMeters(join(root, "depth_m"), name, depth, height, width);
   await Promise.all([
     encodeImage(imagePath, frame.rgb, width, height, "rgb24"),
@@ -267,9 +286,9 @@ export async function rewriteDepthOutputs(
   width: number,
   height: number,
   depth: Float32Array,
-  settings: Pick<OutputSettings, "depthFormat" | "skyMask">,
+  settings: DepthOutputSettings,
 ): Promise<DepthScaleEntry> {
-  const { entry, depth16 } = encodeDepth(depth, settings.depthFormat);
+  const { entry, depth16 } = encodeDepth(depth, settings);
   await writeDepthOutputs(root, name, width, height, depth, depth16, settings.skyMask);
   return entry;
 }

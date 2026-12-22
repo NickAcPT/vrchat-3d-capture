@@ -1560,7 +1560,7 @@ function renderStats(): void {
 
 // Settings form, generated from a field list.
 /** `group` "_" = a top-level setting; `section` overrides the heading it is listed under. */
-type Field = { group: string; key: string; label: string; step?: number; kind?: "bool" | "list" | "select"; options?: Array<[string, string]>; section?: string; /** Only for this Explore strategy. */ strategy?: "panorama" | "parallax" };
+type Field = { group: string; key: string; label: string; step?: number; kind?: "bool" | "list" | "select"; options?: Array<[string, string]>; section?: string; /** Only for this Explore strategy. */ strategy?: "panorama" | "parallax"; /** Only for this depths/ format. */ depthFormat?: "lichtfeld" | "spirula" };
 const FIELDS: Field[] = [
   { group: "panorama", key: "overlap", label: "Photo overlap (0–0.8)", step: 0.05 },
   { group: "panorama", key: "parallaxOffset", label: "Parallax offset (m)", step: 0.05 },
@@ -1624,6 +1624,7 @@ const FIELDS: Field[] = [
       ["spirula", "Spirula (16-bit linear)"],
     ],
   },
+  { group: "output", key: "depthCutoff", label: "Ignore depth beyond (m, 0 = no limit; rewrites existing shots)", step: 5, depthFormat: "spirula" },
   { group: "output", key: "skyMask", label: "Sky masks in masks/ (black = no surface)", kind: "bool" },
   { group: "_", key: "keepRaw", label: "Keep raw 2×2 captures", kind: "bool" },
   {
@@ -1650,10 +1651,12 @@ function renderSettings(): void {
   if (!current) return;
   const open = new Set(JSON.parse(localStorage.getItem("world-scan:settings-open") ?? "[]") as string[]);
   const strategy = (current.settings.explore as Record<string, unknown>).strategy;
+  const depthFormat = (current.settings.output as Record<string, unknown>).depthFormat;
   let lastTitle = "";
   let body = document.createElement("div");
   for (const f of FIELDS) {
     if (f.strategy && f.strategy !== strategy) continue;
+    if (f.depthFormat && f.depthFormat !== depthFormat) continue;
     const title = f.section ?? GROUP_TITLES[f.group] ?? f.group;
     if (title !== lastTitle) {
       const group = document.createElement("details");
@@ -1730,6 +1733,7 @@ async function saveSetting(input: SettingInput): Promise<void> {
   if (!current) return;
   const patch = inputPatch(input);
   const say = (text: string, level: "ok" | "error") => settingsStatus(text, level, input);
+  let saved = "";
   if (!patch) return say(input.dataset.kind === "list" ? "Not saved: use numbers with commas between them" : "Not saved: not a number", "error");
   try {
     const result = await api<{ changed: string[]; needsRebuild: boolean; settings: Settings }>(`/api/projects/${current.slug}/settings`, {
@@ -1738,14 +1742,15 @@ async function saveSetting(input: SettingInput): Promise<void> {
       body: JSON.stringify(patch),
     });
     current.settings = result.settings;
-    say(result.needsRebuild && current.captures.length ? "Saved · press Rebuild cloud to apply it to existing shots" : "Saved", "ok");
+    saved = result.needsRebuild && current.captures.length ? "Saved · press Rebuild cloud to apply it to existing shots" : "Saved";
+    say(saved, "ok");
   } catch (error) {
     say((error as Error).message, "error");
   }
   // Show the stored (clamped / normalised) value.
-  if (input.dataset.key === "strategy") {
-    renderSettings(); // the other strategy has other fields
-    settingsStatus("Saved", "ok", document.getElementById(input.id));
+  if (saved && (input.dataset.key === "strategy" || input.dataset.key === "depthFormat")) {
+    renderSettings(); // the other strategy or format has other fields
+    settingsStatus(saved, "ok", document.getElementById(input.id));
     document.getElementById(input.id)?.focus();
   } else renderSettingValue(input);
   if (input.dataset.group === "explore") exploreSettingsChanged();

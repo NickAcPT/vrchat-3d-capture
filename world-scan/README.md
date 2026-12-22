@@ -328,7 +328,7 @@ skipped.
 |---|---|
 | `images/frame_NNNNNN.png` | RGB quadrant. *Image format* can make new shots `.jpg` (q≈95, 4:4:4, lossy, about 20× smaller). There is no WebP option, because Spirula Studio can't train on it. |
 | `images_hdr/frame_NNNNNN.exr` | HDR mode: merged brackets, linear Rec.709, EV 0 = 1.0 white. |
-| `depths/` | 16-bit PNG, 0 = no surface or unreadable. *depths/ format* is **LichtFeld** (default: inverse depth, as `extract-frames-to-colmap.ts --lidar`) or **Spirula** (linear z-depth, `v / 65535 * png16_linear_scale` m, where the scale is the frame's 99.9th-percentile depth; set `input_depth_is_ray_depth = false`). Changing it rewrites every shot's `depths/` from `depth_m/` as a job (or run `bun src/cli.ts rewrite-depths <slug>`). Per-frame scales are in `depth_m/scales.json`. |
+| `depths/` | 16-bit PNG, 0 = no surface or unreadable. *depths/ format* is **LichtFeld** (default: inverse depth, as `extract-frames-to-colmap.ts --lidar`) or **Spirula** (linear z-depth, `v / 65535 * png16_linear_scale` m, where the scale is the frame's 99.9th-percentile depth; set `input_depth_is_ray_depth = false`), with surfaces beyond *Ignore depth beyond* left out; see *Training with depth in Spirula*. Changing it rewrites every shot's `depths/` from `depth_m/` as a job (or run `bun src/cli.ts rewrite-depths <slug>`). Per-frame scales are in `depth_m/scales.json`. |
 | `depth_m/frame_NNNNNN.npy.zst` | float32 metres (inf = no surface, NaN = unreadable): a standard `.npy` compressed with zstd, about 40× smaller and lossless. In Python: `np.load(io.BytesIO(zstandard.ZstdDecompressor().decompress(path.read_bytes())))`. Older shots' plain `.npy` files still load; `bun src/cli.ts compress-depths <slug>` converts them, deleting each original only after its copy reads back identical. |
 | `normals/` | Same format as `extract-frames-to-colmap.ts --lidar`. |
 | `masks/frame_NNNNNN.png` | *Sky masks*: 8-bit, black where depth is infinite (no surface), white elsewhere. With a people box the levels differ; see *People who have left*. Unreadable pixels take the nearest readable one, as in `make-depth-masks.py`. |
@@ -338,6 +338,23 @@ skipped.
 | `<slug>.decoded.json` | Per-frame poses. |
 | `skybox-equirectangular.png`, `skybox/` | *Skybox*: the stitched panorama (8-bit sRGB PNG) and the 14 faces it was made from. |
 | `world-scan.json`, `.world-scan/` | Project state, and cloud and space-map snapshots. |
+
+### Training with depth in Spirula
+
+Plain, untextured walls look the same in photos wherever they are, so more shots
+don't stop 3DGS from fogging or bending them. Spirula's depth and normal
+supervision does. In one 602-shot scan (15,000 steps, one run per setting),
+`depth_supervision_weight` 0.3 and `normal_supervision_weight` 0.1 cut the share of
+pixels with depth more than 10% off from 39% to 8% on held-out shots. Higher depth
+weights bent the walls less but softened fine detail.
+
+Its depth loss compares the pattern of depths in each photo (a correlation over plain
+metres), so water or hills hundreds of metres away drown out the walls nearby. *Ignore
+depth beyond* (30 m, 0 = no limit) writes those surfaces as 0, which Spirula skips. It
+applies to **Spirula** `depths/` only: `depth_m/`, `masks/` and the point cloud keep
+everything. Changing it rewrites the existing shots' `depths/`. A Spirula project whose
+`depths/` were written without it, or with another value, gets them rewritten when you
+open it.
 
 *COLMAP origin* modes:
 

@@ -47,6 +47,7 @@ function normalizeDegrees(a: number): number {
 const scanner = new Scanner();
 const projects = new Map<string, Project>();
 const autoRebuilt = new Set<string>();
+const autoCut = new Set<string>();
 
 function project(slug: string): Project {
   let p = projects.get(slug);
@@ -59,6 +60,13 @@ function project(slug: string): Project {
     autoRebuilt.add(slug); // once per server run; after a failure, "Rebuild cloud" retries
     if (p.missing.length) scanner.runCatchUp(p);
     else scanner.runRebuild(p, `${slug}: the saved point cloud / space map are out of date; rebuilding them from the captures`);
+  }
+  // Spirula depths/ from before the cutoff (or written with another one): bring them in line, leaving masks/ alone.
+  if (p.depthCutoffOutdated && !scanner.job && !autoCut.has(slug)) {
+    autoCut.add(slug);
+    const { depthCutoff } = p.state.settings.output;
+    scanner.log(`${slug}: rewriting Spirula depths/ ${depthCutoff > 0 ? `without surfaces beyond ${depthCutoff} m` : "without a distance limit"} (Settings → Output)`);
+    scanner.runRewriteDepths(p, false);
   }
   return p;
 }
@@ -155,7 +163,9 @@ const server = Bun.serve({
           const changed = mergeSettings(trial, patch);
           const needsRebuild = changed.some((c) => REBUILD_SETTINGS.test(c));
           const rewriteDepths = changed.some((c) => REWRITE_DEPTH_SETTINGS.test(c));
-          const blocked = changed.filter((c) => REBUILD_SETTINGS.test(c) || REWRITE_DEPTH_SETTINGS.test(c));
+          // Only Spirula depths/ have a cutoff, and it doesn't change masks/.
+          const cutoffChanged = trial.output.depthFormat === "spirula" && Math.max(0, trial.output.depthCutoff) !== p.state.settings.output.depthCutoff;
+          const blocked = changed.filter((c) => REBUILD_SETTINGS.test(c) || REWRITE_DEPTH_SETTINGS.test(c) || (cutoffChanged && c === "output.depthCutoff"));
           if (scanner.job && blocked.length) throw new Error(`Wait for the running job to finish before changing ${blocked.join(", ")}`);
           mergeSettings(p.state.settings, patch);
           const s = p.state.settings;
@@ -176,13 +186,14 @@ const server = Bun.serve({
           s.skybox.width = Math.min(16384, Math.max(256, Math.round(s.skybox.width / 2) * 2));
           if (!IMAGE_FORMATS.includes(s.output.imageFormat)) s.output.imageFormat = DEFAULT_OUTPUT_SETTINGS.imageFormat;
           if (!DEPTH_FORMATS.includes(s.output.depthFormat)) s.output.depthFormat = DEFAULT_OUTPUT_SETTINGS.depthFormat;
+          s.output.depthCutoff = Math.max(0, s.output.depthCutoff);
           if (!ORIGIN_MODES.includes(s.output.origin)) s.output.origin = DEFAULT_OUTPUT_SETTINGS.origin;
           if (changed.length) {
             p.saveState();
             scanner.log(`Saved ${changed.join(", ")}${needsRebuild ? " (rebuild to apply to existing captures)" : ""}`);
           }
           // Keep depths/ in one encoding: redo the existing shots' depths/ and masks/ now.
-          if (rewriteDepths && p.state.captures.length) scanner.runRewriteDepths(p);
+          if ((rewriteDepths || cutoffChanged) && p.state.captures.length) scanner.runRewriteDepths(p, rewriteDepths);
           // A new origin moves every camera and point: rewrite the COLMAP files now.
           else if (changed.includes("output.origin") && p.state.captures.length && !scanner.job && !p.stale) scanner.runExport(p);
           return Response.json({ changed, needsRebuild, settings: s });

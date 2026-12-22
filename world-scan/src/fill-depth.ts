@@ -24,7 +24,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scansRoot } from "./args.ts";
-import { linearDepth16, readDepthMeters } from "./outputs.ts";
+import { linearDepth16, readDepthMeters, withinCutoff } from "./outputs.ts";
 import { LIDAR_DEPTH_MAX_METERS, LIDAR_DEPTH_MIN_METERS, writeNpyFloat32 } from "../../extract-frames-to-colmap.ts";
 
 const CODES = 32768;
@@ -322,7 +322,7 @@ export function inverseDepth16(depth: Float32Array, inverseScale: number): Buffe
 
 // --- CLI ----------------------------------------------------------------------------
 
-type Capture = { id: number; width: number; height: number; k: Intrinsics; scale?: { png16_inverse_scale?: number; png16_linear_scale?: number } };
+type Capture = { id: number; width: number; height: number; k: Intrinsics; scale?: { png16_inverse_scale?: number; png16_linear_scale?: number; png16_max_depth?: number } };
 
 function flag(name: string): string | undefined {
   const i = Bun.argv.indexOf(`--${name}`);
@@ -368,7 +368,7 @@ async function main(): Promise<void> {
       };
       writeNpyFloat32(join(root, "depth_m_filled", `${n}.npy`), filled, c.height, c.width);
       await Promise.all([
-        writePng(join(root, "depths_filled", `${n}.png`), c.scale?.png16_linear_scale ? linearDepth16(filled, c.scale.png16_linear_scale) : inverseDepth16(filled, c.scale?.png16_inverse_scale ?? 1), c.width, c.height, "gray16be"),
+        writePng(join(root, "depths_filled", `${n}.png`), c.scale?.png16_linear_scale ? linearDepth16(withinCutoff(filled, c.scale.png16_max_depth ?? 0), c.scale.png16_linear_scale) : inverseDepth16(filled, c.scale?.png16_inverse_scale ?? 1), c.width, c.height, "gray16be"),
         writePng(join(root, "normals_filled", `${n}.png`), normalsFilled, c.width, c.height, "rgb24"),
       ]);
       report.push({

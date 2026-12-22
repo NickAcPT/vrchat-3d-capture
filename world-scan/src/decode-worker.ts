@@ -14,7 +14,7 @@ import {
 } from "../../extract-frames-to-colmap.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, parse } from "node:path";
-import { writeFrameOutputs, type DepthScaleEntry, type OutputSettings } from "./outputs.ts";
+import { writeFrameOutputs, type DepthOutputSettings, type DepthScaleEntry } from "./outputs.ts";
 import { encodeExr, measureEvOffset, mergeBrackets, type Bracket } from "./hdr.ts";
 
 export type DecodeRequest = {
@@ -33,7 +33,7 @@ export type DecodeRequest = {
   brackets?: Array<{ ev: number; pixels: Uint8Array; rawPath?: string }>;
   hdrPath?: string;
   /** depths/ encoding and whether to write masks/; images/ format comes from imagePath's extension. */
-  output: Pick<OutputSettings, "depthFormat" | "skyMask">;
+  output: DepthOutputSettings;
 };
 
 /** A bracket measured this far (stops) from its requested EV means the exposure change didn't apply. */

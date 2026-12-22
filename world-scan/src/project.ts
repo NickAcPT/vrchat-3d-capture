@@ -482,7 +482,7 @@ export class Project {
                 hdrPath: join(this.root, hdrImage),
               }
             : {}),
-          output: { depthFormat: output.depthFormat, skyMask: output.skyMask },
+          output: { depthFormat: output.depthFormat, depthCutoff: output.depthCutoff, skyMask: output.skyMask },
         },
         [...new Set([capture, ...brackets.map((b) => b.image)].map((i) => i.data.buffer as ArrayBuffer))],
       );
@@ -746,9 +746,11 @@ export class Project {
    * Rewrites every shot's depths/ PNG (and masks/ PNG when sky masks are on)
    * from its depth_m/ with the current output settings, e.g. after switching
    * between LichtFeld and Spirula depth. Updates the scales and scales.json.
+   * `masks` false leaves masks/ alone, for a change that only affects depths/.
    */
-  async rewriteDepths(onProgress?: Progress): Promise<void> {
-    const { output } = this.state.settings;
+  async rewriteDepths(onProgress?: Progress, masks = true): Promise<void> {
+    const output = { ...this.state.settings.output };
+    if (!masks) output.skyMask = false;
     const queue = [...this.state.captures];
     let done = 0;
     const worker = async () => {
@@ -763,6 +765,12 @@ export class Project {
     this.saveState();
     mkdirSync(join(this.root, "depth_m"), { recursive: true });
     await Bun.write(join(this.root, "depth_m", "scales.json"), this.scalesJson());
+  }
+
+  /** Whether some shots' Spirula depths/ were written with another cutoff, e.g. before there was one. */
+  get depthCutoffOutdated(): boolean {
+    const { depthFormat, depthCutoff } = this.state.settings.output;
+    return depthFormat === "spirula" && this.state.captures.some(({ scale }) => scale?.png16_linear_scale !== undefined && (scale.png16_max_depth ?? 0) !== depthCutoff);
   }
 
   /** Whether masks/ depends on subject zones, or did and has to be put back. */

@@ -4,6 +4,7 @@ import type { UserCameraPose } from "../capture-path-with-usercamera-pose";
 import type { Vec3 } from "../extract-frames-to-colmap";
 import type { Subject } from "./subject";
 import { GROUND_CELL_METERS } from "./subject";
+import { inView } from "./view";
 import { cellKey, cellOf, DEG, unityForward } from "../world-scan/src/geometry";
 
 const CELL_METERS = 0.1;
@@ -124,11 +125,29 @@ export class Walls {
     return cell >= 0 && (this.empty[cell] === 1 || this.points[cell]! >= MIN_POINTS_PER_CELL);
   }
 
+  /**
+   * Whether `p` is in or right next to someone who is not in the capture. Not left to the photos
+   * looking for walls: those can have people missing, who then look like empty space.
+   */
+  private nearBystander(p: Vec3): boolean {
+    const { bystanders } = this.subject;
+    if (!bystanders?.size) return false;
+    const reach = Math.ceil(PEOPLE_CLEARANCE_METERS / GROUND_CELL_METERS);
+    const ix = cellOf(p.x, GROUND_CELL_METERS);
+    const iz = cellOf(p.z, GROUND_CELL_METERS);
+    for (let dx = -reach; dx <= reach; dx++) {
+      for (let dz = -reach; dz <= reach; dz++) {
+        if (Math.hypot(dx, dz) <= reach && p.y < (bystanders.get(cellKey(ix + dx, 0, iz + dz)) ?? -Infinity) + PEOPLE_CLEARANCE_METERS) return true;
+      }
+    }
+    return false;
+  }
+
   /** Whether a camera fits at `p`: in space a photo showed to be empty, and not too near anything. */
   fits(p: Vec3): boolean {
     const cell = this.cell(p.x, p.y, p.z);
     if (cell < 0 || this.empty[cell] !== 1) return false;
-    if (p.y < this.floor + FLOOR_CLEARANCE_METERS - FLOOR_BIN_METERS) return false;
+    if (p.y < this.floor + FLOOR_CLEARANCE_METERS - FLOOR_BIN_METERS || this.nearBystander(p)) return false;
     const reach = Math.ceil(WALL_CLEARANCE_METERS / CELL_METERS);
     for (let dx = -reach; dx <= reach; dx++) {
       for (let dy = -reach; dy <= reach; dy++) {
@@ -204,19 +223,6 @@ const MAX_SURVEY_FAILURES = 4;
 const SURVEY_SIDES = 16;
 const SURVEY_HEIGHTS = [0.5, 0.95, 1.4]; // of the subject's
 const SURVEY_DISTANCES = [0, 0.33, 0.67, 1]; // from next to the subject to as far as the cameras go
-/** Less than the photo's actual 0.778 and 0.4375, so what has to be in it isn't at its edge. */
-const HALF_VIEW_WIDTH = 0.7;
-const HALF_VIEW_HEIGHT = 0.38;
-
-function inView(pose: UserCameraPose, p: Vec3): boolean {
-  const forward = unityForward(pose[3], pose[4]);
-  const right = unityForward(0, pose[4] + 90);
-  const up = unityForward(pose[3] - 90, pose[4]);
-  const d = { x: p.x - pose[0], y: p.y - pose[1], z: p.z - pose[2] };
-  const along = d.x * forward.x + d.y * forward.y + d.z * forward.z;
-  return along > 0 && Math.abs(d.x * right.x + d.z * right.z) < HALF_VIEW_WIDTH * along && Math.abs(d.x * up.x + d.y * up.y + d.z * up.z) < HALF_VIEW_HEIGHT * along;
-}
-
 function lookingAt(from: Vec3, to: Vec3): UserCameraPose {
   const [x, z] = [to.x - from.x, to.z - from.z];
   return [from.x, from.y, from.z, Math.atan2(from.y - to.y, Math.hypot(x, z)) / DEG, (Math.atan2(x, z) / DEG + 360) % 360, 0];

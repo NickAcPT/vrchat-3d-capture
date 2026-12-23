@@ -1,10 +1,13 @@
 // Path and capture for capture-rig-listener.ts: rings of Lidar Mode photos around people,
 // saved as a world-scan project (opens in world-scan's UI, same files as its scans).
+import { join } from "node:path";
 import { decodeLidarAvatarRoot, type FrameMetadata, type RgbImage, type Vec3 } from "../extract-frames-to-colmap";
 import { captureBulk, type UserCameraPose } from "../capture-path-with-usercamera-pose";
-import { findSubject, LOOK_DOWN_DEGREES, probePoints, probeView, readMetadata, type Subject } from "./subject";
+import { CaptureDebug } from "./debug";
+import { cellMiddle, findSubject, LOOK_DOWN_DEGREES, probePoints, probeView, readMetadata, type Look, type Subject } from "./subject";
 import { FLOOR_CLEARANCE_METERS, survey, Walls, type Spot } from "./walls";
 import { enableLidarToggles, findHudTogglePaths, getParameter, getPose, parsePam, restoreToggles, setParameter, setPose } from "../world-scan/src/api";
+import { scansRoot } from "../world-scan/src/args";
 import { decodePool } from "../world-scan/src/decode-pool";
 import { DEG, rotate, unityForward } from "../world-scan/src/geometry";
 import { chooseLidarColours, getSoftColours, setSoftColours } from "../world-scan/src/lidar-colours";
@@ -135,19 +138,22 @@ async function findWalls(
   player: Vec3 | null,
   signal: AbortSignal,
   log: (message: string) => void,
+  debug: CaptureDebug,
 ): Promise<Walls> {
   const wanted = ideal.map(([x, y, z]) => ({ x, y, z }));
   const reach = Math.max(...wanted.map((p) => Math.hypot(p.x - subject.x, p.z - subject.z)));
   const walls = new Walls(subject, reach, Math.max(...wanted.map((p) => p.y)) - subject.bottom);
   const waist = player && { ...player, y: player.y + (await getParameter<number>("/avatar/eyeheight")) / 2 };
   const { photos, failed, unseen } = await survey(walls, subject, startPose, wanted, waist, async (pose) => {
-    const image = await shootAt(pose, signal, () => {}, SURVEY_TIMEOUT_MILLISECONDS);
+    const image = await shootAt(pose, signal, () => {}, SURVEY_TIMEOUT_MILLISECONDS, debug);
+    if (image) debug.photo("walls", pose, image);
     try {
       return image && probeView(image);
     } catch {
       return null; // not readable as Lidar Mode
     }
   });
+  debug.data.walls = { photos, failed, unseen };
   if (photos === 0) throw new Error("could not look around for walls: all the photos for it failed");
   if (failed) log(`${failed} of the ${photos + failed} photos looking for walls failed`);
   if (unseen) log(`Could not see ${unseen} of the ${wanted.length} places for the camera: keeping it out of there`);
@@ -286,13 +292,21 @@ export async function retakeLost<T extends { pose: UserCameraPose }>(
  * camera opens, frames can fail or still come from where it was before. Null when none was,
  * after logging what was wrong with the last one.
  */
-async function shootAt(pose: UserCameraPose, signal: AbortSignal, log: (message: string) => void, timeout = CAMERA_MOVE_TIMEOUT_MILLISECONDS): Promise<RgbImage | null> {
+async function shootAt(
+  pose: UserCameraPose,
+  signal: AbortSignal,
+  log: (message: string) => void,
+  timeout = CAMERA_MOVE_TIMEOUT_MILLISECONDS,
+  debug?: CaptureDebug,
+): Promise<RgbImage | null> {
   let problem = "no frame came";
+  let rejected: RgbImage | undefined;
   const deadline = performance.now() + timeout;
   while (!signal.aborted && performance.now() < deadline) {
     try {
       for await (const frame of captureBulk([pose], "pam")) {
         const image = parsePam(frame.image);
+        rejected = image;
         const meta = readMetadata(image);
         if (isTakenAt(meta, pose)) return image;
         const { x, y, z } = meta.photoPos;
@@ -307,6 +321,7 @@ async function shootAt(pose: UserCameraPose, signal: AbortSignal, log: (message:
     }
     await Bun.sleep(50);
   }
+  if (rejected) debug?.photo("photo", pose, rejected, problem);
   if (!signal.aborted) {
     const [x, y, z, pitch, yaw] = pose.map((v) => v.toFixed(2));
     log(`No photo from ${x}, ${y}, ${z} (pitch ${pitch}, yaw ${yaw}): ${problem}`);
@@ -360,17 +375,53 @@ async function assumeSubject(
 }
 
 /**
+ * How far away the camera is, for the rings: from the subject's middle, or if that is more, as far
+ * from the outside of the group as it is from whoever is nearest. Next to a wide group, the first
+ * can be less than the group's own width, which put every ring right up against people.
+ */
+export function ringDistance({ x, z, halfWidth, people }: Subject, camera: { x: number; z: number }): number {
+  const fromMiddle = Math.hypot(camera.x - x, camera.z - z);
+  if (!people?.size) return fromMiddle;
+  const nearest = Math.min(...[...people].map(cellMiddle).map(([px, pz]) => Math.hypot(camera.x - px, camera.z - pz)));
+  return Math.max(fromMiddle, halfWidth + nearest);
+}
+
+/**
  * Captures who the camera is aimed at when this starts and everyone standing close to them, or
  * who or what is at `chosenCenter`. One ring is as far away as the camera is, the others closer.
  *
  * Shoots the rings, then puts the HUD toggles, the world and the camera pose back. Only then
  * are the photos decoded and written (`saved`): doing it while shooting takes CPU from VRChat,
  * which cost a third of the photos. Until then they are in memory, about 25 MB each at 4K.
+ *
+ * What it went by is saved too (see debug.ts): in the project's rig-debug/, or when there is no
+ * project because the capture failed, in rig-debug/<name>/ next to the projects.
  */
 export async function captureOrbit(
   chosenCenter: Vec3 | undefined,
   signal: AbortSignal,
+  logLine: (message: string) => void,
+): Promise<{ saved: Promise<void> }> {
+  const debug = new CaptureDebug();
+  const log = debug.logTo(logLine);
+  try {
+    return await shootOrbit(chosenCenter, signal, log, debug);
+  } catch (error) {
+    if (debug.hasPhotos) {
+      debug.data.error = error instanceof Error ? error.message : String(error);
+      const dir = join(scansRoot(), "rig-debug", projectName());
+      await debug.save(dir, log);
+      log(`What it went by is in ${dir}`);
+    }
+    throw error;
+  }
+}
+
+async function shootOrbit(
+  chosenCenter: Vec3 | undefined,
+  signal: AbortSignal,
   log: (message: string) => void,
+  debug: CaptureDebug,
 ): Promise<{ saved: Promise<void> }> {
   await waitForCamera(signal, log);
   const startPose = await getPose();
@@ -396,7 +447,21 @@ export async function captureOrbit(
     await Bun.sleep(TOGGLE_SETTLE_MILLISECONDS);
     if (softColours !== undefined) await chooseLidarColours(softColours, () => shootAt(startPose, signal, log), log);
     const player = await findPlayer(startPose, signal, log);
-    subject = await findSubject((pose) => shootAt(pose, signal, log), startPose, chosenCenter, log);
+    Object.assign(debug.data, { startPose, chosenCenter, player });
+    const look: Look = async (kind, pose) => {
+      const image = await shootAt(pose, signal, log, kind === "camera" ? undefined : SURVEY_TIMEOUT_MILLISECONDS, debug);
+      if (image === null) return null;
+      debug.photo(kind, pose, image);
+      try {
+        return probePoints(image);
+      } catch (error) {
+        if (kind === "camera") throw error;
+        return null; // the other photos can do without it
+      }
+    };
+    const { subject: seen, probes } = await findSubject(look, startPose, chosenCenter, player, log);
+    subject = seen;
+    debug.data.probes = probes;
     if (worldWasShown) {
       await setParameter(SHOW_WORLD, true);
       await Bun.sleep(WORLD_SETTLE_MILLISECONDS);
@@ -406,7 +471,9 @@ export async function captureOrbit(
     // Feet can be a little in the floor or above it.
     if (player && Math.abs(subject.bottom - player.y) < SAME_FLOOR_METERS) subject.bottom = player.y;
 
-    const distance = Math.hypot(camera.x - subject.x, camera.z - subject.z);
+    const distance = ringDistance(subject, camera);
+    const { people, bystanders, ...size } = subject;
+    debug.data.subject = { ...size, found, distance, people: [...(people ?? [])].map(cellMiddle), bystanders: [...(bystanders ?? [])].map(([key, top]) => [...cellMiddle(key), top]) };
     if (distance < MIN_DISTANCE_METERS) throw new Error(`the camera is only ${distance.toFixed(2)} m from the center; move it further away`);
     const who = found ? "who the camera is aimed at" : chosenCenter ? "the center" : "you, as if standing (no avatar was found in view of the camera, yours included)";
     log(
@@ -414,8 +481,10 @@ export async function captureOrbit(
         `${(subject.top - subject.bottom).toFixed(2)} m tall at ${subject.x.toFixed(2)}, ${subject.bottom.toFixed(2)}, ${subject.z.toFixed(2)}`,
     );
     const ideal = subjectPoses(subject, distance);
-    const walls = await findWalls(subject, startPose, ideal, player, signal, log);
+    debug.data.idealPoses = ideal;
+    const walls = await findWalls(subject, startPose, ideal, player, signal, log, debug);
     poses = subjectPoses(subject, distance, walls);
+    debug.data.poses = poses;
     const moved = poses.filter((pose) => !ideal.some((other) => other.every((v, i) => v === pose[i]))).length;
     if (moved || poses.length < ideal.length) log(`Walls: moved ${moved} of ${ideal.length} photos out of them, left out ${ideal.length - poses.length}`);
     if (poses.length === 0) throw new Error("there is no room for the camera around them");
@@ -461,10 +530,10 @@ export async function captureOrbit(
   if (subject === null || photos.length === 0) throw new Error("No photos were taken");
   log(`Shot ${photos.length} photos in ${((performance.now() - started) / 1000).toFixed(1)} s, saving...`);
   const center = { x: subject.x, y: (subject.bottom + subject.top) / 2, z: subject.z };
-  return { saved: save(photos, center, subject.bottom, log) };
+  return { saved: save(photos, center, subject.bottom, log, debug) };
 }
 
-async function save(photos: Photo[], center: Vec3, floorY: number, log: (message: string) => void): Promise<void> {
+async function save(photos: Photo[], center: Vec3, floorY: number, log: (message: string) => void, debug: CaptureDebug): Promise<void> {
   const total = photos.length;
   const project = Project.create(projectName());
   project.state.settings.output.origin = "centroid"; // the rings' middle, not one of the photos
@@ -473,20 +542,28 @@ async function save(photos: Photo[], center: Vec3, floorY: number, log: (message
   const station = project.addStation("explore", center, true);
 
   const dropped: string[] = [];
-  const worker = async (): Promise<void> => {
-    // Taken off the list so each photo's memory is freed once it is written.
-    for (let photo = photos.shift(); photo; photo = photos.shift()) {
-      try {
-        await project.addCapture(parsePam(photo.pam), [...photo.pose], station.id);
-      } catch (error) {
-        dropped.push(error instanceof Error ? error.message : String(error));
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: decodePool.size }, worker));
+  try {
+    await addPhotos();
+  } finally {
+    await debug.save(join(project.root, "rig-debug"), log); // last, so the log is complete
+  }
 
-  for (const reason of new Set(dropped)) log(`Dropped a photo: ${reason}`);
-  if (dropped.length === total) throw new Error(`None of the photos were usable (${project.root})`);
-  const { images, points } = await project.writeColmap();
-  log(`Saved ${images} photos and ${points} points to ${project.root}${dropped.length ? ` (${dropped.length} dropped)` : ""}`);
+  async function addPhotos(): Promise<void> {
+    const worker = async (): Promise<void> => {
+      // Taken off the list so each photo's memory is freed once it is written.
+      for (let photo = photos.shift(); photo; photo = photos.shift()) {
+        try {
+          await project.addCapture(parsePam(photo.pam), [...photo.pose], station.id);
+        } catch (error) {
+          dropped.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: decodePool.size }, worker));
+
+    for (const reason of new Set(dropped)) log(`Dropped a photo: ${reason}`);
+    if (dropped.length === total) throw new Error(`None of the photos were usable (${project.root})`);
+    const { images, points } = await project.writeColmap();
+    log(`Saved ${images} photos and ${points} points to ${project.root}${dropped.length ? ` (${dropped.length} dropped)` : ""}`);
+  }
 }

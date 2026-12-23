@@ -70,4 +70,6 @@ bun run .\capture-rig-listener.ts
 
 Requires the `ThreeDPics` prefab on the avatar (needs [VRCFury](https://vrcfury.com/)). You also need the [world-scan](world-scan/README.md) setup and the `CameraShader.shader`, with captures showing up in world-scan as `rig-...` projects.
 
+Each project has a `rig-debug/` folder with the measuring photos, camera poses and log of the capture, to find out why someone was missed. When a capture fails, it is in `rig-debug/` next to the projects instead. The photos can show people nearby too, so check them before sharing a project.
+
 If SteamVR starts the listener for you, pass `--exit-with-parent` (Windows only) so it stops with SteamVR. Otherwise Steam keeps counting SteamVR as running and will not start it again.
